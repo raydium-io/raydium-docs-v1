@@ -28,20 +28,16 @@ A swap charges the gross fee off the input amount, and the whole input, fee incl
 gross_fee = ceil(amount_in * swap_fee_numerator / swap_fee_denominator)   // 0.25% of amount_in
 ```
 
-The fee raises `k`. The split happens later, when `Deposit`, `Withdraw` or `WithdrawPnl` runs `calc_take_pnl` (`Withdraw` skips it while the pool is `WithdrawOnly`). That step measures how far the reserves have grown since the baseline stored on `TargetOrders`. With the default parameters, it books 12% of the growth into `need_take_pnl_coin` **and** `need_take_pnl_pc`, in proportion to the reserves, and leaves the other 88% in the pool for LPs. If either amount rounds to zero, it books nothing. The formula is in [`products/amm-v4/math`](/products/amm-v4/math#settlement-step-pnl).
+The fee raises `k`. The split happens later, when `Deposit`, `Withdraw` or `WithdrawPnl` runs `calc_take_pnl` (`Withdraw` skips it while the pool is `WithdrawOnly`). That step measures how far the reserves have grown since the baseline stored on `TargetOrders`. With the default parameters, it books 12% of each reserve's growth, measured against the baseline re-priced at today's reserve ratio, into `need_take_pnl_coin` **and** `need_take_pnl_pc`, and leaves the other 88% in the pool for LPs. If either amount rounds to zero, it books nothing. The formula is in [`products/amm-v4/math`](/products/amm-v4/math#settlement-step-pnl).
 
 - Between realisations the protocol's share is still in the curve's reserves, so `need_take_pnl_*` lags the fees swaps have earned.
-- Once booked, `need_take_pnl_*` sits in the vault but is subtracted from the reserves the curve uses, so the later sweep doesn't move the price.
+- Once booked, `need_take_pnl_*` sits in the vault but is subtracted from the reserves the curve uses, so the later sweep leaves the price unchanged.
 
 ## `total_pnl_*` counters (historical)
 
 <Note>
-  **Frozen.** The 2026-07 upgrade stopped updating `state_data.total_pnl_{coin,pc}`. They keep their last values. The protocol-fee mechanism is unaffected.
+  **Frozen.** The 2026-07 upgrade stopped updating `state_data.total_pnl_{coin,pc}`. They hold historical totals of reserve growth before the 12% share. Current accounting uses `need_take_pnl_*`.
 </Note>
-
-Before the removal, `calc_take_pnl` also added the full growth amounts, before applying `pnl_numerator / pnl_denominator` (12% by default), to `total_pnl_pc` and `total_pnl_coin` each time it realised PnL. They were lifetime counters of realised `k` growth, and `calc_take_pnl` was their only writer. Grid fills changed the reserves like any other trade, so any gain from them appeared in the same growth measure.
-
-Today the only fee is the 0.25% swap fee.
 
 ## Collection
 
@@ -51,11 +47,11 @@ Today the only fee is the 0.25% swap fee.
 2. Transfers the full `need_take_pnl_coin` / `need_take_pnl_pc` from the pool vaults to the destination accounts. If either exceeds its vault balance, the call fails with `TakePnlError`.
 3. Zeroes the counters and resets the `TargetOrders` baseline.
 
-When step 1 books new PnL, it takes those tokens out of the curve's reserves, so **`k` shrinks**. The price doesn't move, because both sides shrink in proportion. Paying out PnL booked earlier doesn't change `k`, because the curve already excluded it. The `WithdrawPnl` account layout changed in the 2026-07 upgrade (see [instructions](/products/amm-v4/instructions#withdrawpnl)).
+When step 1 books new PnL, it takes those tokens out of the curve's reserves, so **`k` shrinks**. Both sides shrink in proportion, so the price moves only by integer rounding. The exact effect on `k` is in [`products/amm-v4/math`](/products/amm-v4/math#settlement-step-pnl). Paying out PnL booked earlier leaves `k` unchanged, because the curve already excludes it. The `WithdrawPnl` account layout changed in the 2026-07 upgrade (see [instructions](/products/amm-v4/instructions#withdrawpnl)).
 
 ## LP fee redemption
 
-There is no dedicated "collect LP fees" instruction. LP fees stay in the vaults and raise the reserves behind each LP token; LPs collect them by burning LP tokens via `Withdraw`. Each PnL booking takes the protocol's share of that growth back out: 12% under the default parameters.
+There is no dedicated "collect LP fees" instruction. LP fees stay in the vaults and raise the reserves behind each LP token; LPs collect them by burning LP tokens via `Withdraw`. Each PnL booking takes the protocol's share of that growth back out: 12% of each reserve's growth under the default parameters.
 
 ## Visualization: where 1,000 USDC of volume goes
 
@@ -69,27 +65,27 @@ Gross trade fee (0.25%):   $2.50   → stays in the pool at swap time, raises k
 Enters the curve:         $997.50   → the user receives the curve's output for this amount
 ```
 
-Compare to CPMM `AmmConfig[0]` (0.25% tier, no creator fee): LP gets \$2.10, protocol \$0.30, fund \$0.10. CPMM introduces the fund line by carving it out of what would have been LP's share in AMM v4's equivalent tier.
+Compare to a CPMM 0.25% tier with a 12% / 4% split and no creator fee: LP gets \$2.10, protocol \$0.30, fund \$0.10. CPMM introduces the fund line by carving it out of what would have been LP's share in AMM v4's equivalent tier.
 
 ## Comparison table
 
-| | AMM v4 default | CPMM `index=0` | CLMM `index=1` |
+| | AMM v4 default | CPMM 0.25% tier | CLMM 0.25% tier |
 |---|---|---|---|
 | Trade fee | 0.25% | 0.25% | 0.25% |
 | LP | ≈0.22% economic equivalent | 0.21% | 0.21% (84% of the trade fee) |
 | Protocol | ≈0.03% economic equivalent | 0.03% | 0.03% (12%) |
 | Fund | N/A | 0.01% | 0.01% (4%) |
-| Creator (optional) | N/A | 0 by default | N/A |
+| Creator (optional) | N/A | Set per config | N/A |
 | Where fees sit | Pool vault + need_take_pnl_* | Pool vault + protocol_fees_* + fund_fees_* | Global + per-tick + per-position |
 
 Full matrix in [`reference/fee-comparison`](/reference/fee-comparison).
 
 ## Integrator notes
 
-- **Quoting.** Fetch `AmmInfo` via the SDK or `api-v3.raydium.io/pools/info/ids`. Reserves are now vault-only, so you can quote against the vault balances directly — just remember to subtract `need_take_pnl_*` (accrued PnL is held in the vault but excluded from the curve).
-- **SDK quotation limitation.** In SDK V2 `0.2.85-alpha`, `liquidity.computeAmountOut()` and `liquidity.computeAmountIn()` use a fixed `25 / 10_000` swap fee, while the program reads each pool's `AmmInfo.fees`. For a pool whose fee differs from the default, calculate the quote from the on-chain fee values. `computeAmountIn` also has a separate rounding issue; see [Code demos](/products/amm-v4/code-demos#pitfalls).
-- **Read fees from chain.** The admin can change any pool's fees with `SetParams`, so read `AmmInfo.fees` for each pool. A 2026-11-20 mainnet sample found default values in all 3,559 AMM v4 pools returned among the five highest-TVL API pages; the smallest held about $7,830.
-- **No rewards.** AMM v4 does not support on-pool reward emissions. Ecosystem farms are the staking-layer equivalent: Farm v6 is current, and Farm v3 / v5 are wind-down only — see [`products/farm-staking`](/products/farm-staking).
+- **Quoting.** Fetch `AmmInfo` via the SDK or `api-v3.raydium.io/pools/info/ids`. Quote against the vault balances minus `need_take_pnl_*`, which sits in the vault but is excluded from the curve.
+- **SDK quotation limitation.** In SDK V2 `0.2.87-alpha`, `liquidity.computeAmountOut()` and `liquidity.computeAmountIn()` use a fixed `25 / 10_000` swap fee, while the program reads each pool's `AmmInfo.fees`. For a pool whose fee differs from the default, calculate the quote from the on-chain fee values. `computeAmountIn` also has a separate rounding issue; see [Code demos](/products/amm-v4/code-demos#pitfalls).
+- **Read fees from chain.** The admin can change any pool's fees with `SetParams`, so read `AmmInfo.fees` for each pool.
+- **Rewards.** AMM v4 pools earn rewards through ecosystem farms: Farm v6 is current, and Farm v3 / v5 are wind-down only — see [`products/farm-staking`](/products/farm-staking).
 
 ## Where to go next
 
