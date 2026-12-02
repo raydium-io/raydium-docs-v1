@@ -4,7 +4,7 @@ description: "End-to-end TypeScript examples: create a CLMM pool, open a positio
 ---
 
 <Info>
-  **Version banner.** All TypeScript demos target `@raydium-io/raydium-sdk-v2@0.2.64-alpha`; they were last executed against `0.2.42-alpha` (2026-04) and their call signatures re-checked against the `0.2.64-alpha` source on 2026-09-09, against Solana mainnet-beta. The Rust CPI skeleton at the end targets `raydium-clmm` on `master`, Anchor `1.0.2`, the same pin as the CPMM page, so the two can live in one crate. Program IDs come from [`reference/program-addresses`](/reference/program-addresses) via the SDK.
+  **Version banner.** All TypeScript demos target `@raydium-io/raydium-sdk-v2@0.2.87-alpha` on Solana mainnet-beta. They were last executed against `0.2.42-alpha` (2026-04); on 2026-11-26 every TypeScript block on this page was type-checked against the published `0.2.87-alpha` package, and the program behavior was checked against `raydium-clmm` at `6d7a0f82`. The Rust CPI skeleton at the end targets `raydium-clmm` on `master`, Anchor `1.0.2`, the same pin as the CPMM page, so the two can live in one crate. Program IDs come from [`reference/program-addresses`](/reference/program-addresses) via the SDK.
 </Info>
 
 ## Setup
@@ -52,7 +52,7 @@ const mintB = await raydium.token.getTokenInfo(
 // getClmmConfigs() returns ApiClmmConfigInfo (id is a string). createPool wants
 // ClmmConfigInfo, which needs a PublicKey id plus fundOwner/description — convert:
 const clmmConfigs = await raydium.api.getClmmConfigs();
-const picked = clmmConfigs.find((c) => c.index === 1)!;        // 0.05% tier
+const picked = clmmConfigs.find((c) => c.index === 1)!;        // 0.25% tier, tick spacing 60
 const ammConfig = { ...picked, id: new PublicKey(picked.id), fundOwner: "", description: "" };
 
 const initialPrice = new Decimal(160);        // 160 USDC per SOL
@@ -73,8 +73,11 @@ The SDK:
 
 - Sorts `mint1`/`mint2` by byte order before derivation.
 - Computes `sqrt_price_x64 = floor(sqrt(initialPrice × 10^(dB−dA)) × 2^64)`.
-- Creates the `observation` and `tick_array_bitmap_extension` accounts.
-- Pays the pool-creation fee defined by `ammConfig`.
+- Passes the `observation` and `tick_array_bitmap_extension` PDAs, which `CreatePool` creates.
+
+The creator pays only rent for the new accounts; CLMM charges no pool-creation fee.
+
+`getClmmConfigs()` returns the configs the API lists. Read the `AmmConfig` accounts for the complete set.
 
 ## Open a position in a chosen range
 
@@ -84,7 +87,7 @@ Source: [`src/clmm/createPosition.ts`](https://github.com/raydium-io/raydium-sdk
 import { PoolUtils, TickUtil } from "@raydium-io/raydium-sdk-v2";
 
 const POOL_ID = "<POOL_ID>";   // base58 string
-// note: CLMM's getPoolInfoFromRpc returns `rpcPoolInfo`, not `rpcData` (CPMM's does)
+// CLMM's getPoolInfoFromRpc returns `rpcPoolInfo` (CPMM's returns `rpcData`)
 const { poolInfo, poolKeys, rpcPoolInfo } = await raydium.clmm.getPoolInfoFromRpc(POOL_ID);
 
 // Choose a price range. Here: ±10% of current.
@@ -93,7 +96,7 @@ const lowerPrice   = currentPrice.mul(0.9);
 const upperPrice   = currentPrice.mul(1.1);
 
 // Snap to valid ticks for this pool's tick_spacing.
-// The class is TickUtil (singular), and it takes decimals + tickSpacing, not poolInfo.
+// TickUtil (singular) takes the mint decimals and tickSpacing.
 const { tick: tickLower } = TickUtil.getPriceAndTick({
   price: lowerPrice,
   mintADecimals: poolInfo.mintA.decimals,
@@ -141,7 +144,7 @@ const { txId } = await execute({ sendAndConfirm: true });
 console.log("Position opened, tx:", txId);
 ```
 
-The SDK computes which tick arrays the range touches and passes them as accounts. It does not need to bundle any init instruction — there is no init-tick-array instruction; `OpenPosition*` allocates a missing tick array itself, at the payer's expense.
+The SDK computes which tick arrays the range touches and passes them as accounts. `OpenPosition*` allocates a missing tick array itself, at the payer's expense.
 
 ## Increase liquidity on an existing position
 
@@ -150,25 +153,44 @@ Source: [`src/clmm/increaseLiquidity.ts`](https://github.com/raydium-io/raydium-
 ```ts
 const positionNftMint = new PublicKey("<POSITION_NFT_MINT>");
 
-// There is no getPositionInfo — enumerate the wallet's positions and pick one.
+// Enumerate the wallet's positions and pick one.
 const allPositions = await raydium.clmm.getOwnerPositionInfo({
   programId: poolInfo.programId,
 });
 const positionAccount = allPositions.find((p) => p.nftMint.equals(positionNftMint));
 if (!positionAccount) throw new Error("position not found for this wallet");
 
-const { execute } = await raydium.clmm.increasePositionFromBase({
+// Quote the liquidity a 0.005 SOL deposit adds to this position's range.
+const slippage = 0.01;
+const amountA = new BN(5_000_000);
+const quote = await PoolUtils.getLiquidityAmountOutFromAmountIn({
   poolInfo,
+  slippage: 0,
+  inputA: true,
+  tickLower: positionAccount.tickLower,
+  tickUpper: positionAccount.tickUpper,
+  amount: amountA,
+  add: true,
+  amountHasFee: true,
+  epochInfo: await raydium.fetchEpochInfo(),
+});
+
+// increasePositionFromLiquidity takes the position exactly as getOwnerPositionInfo returns it.
+const { execute } = await raydium.clmm.increasePositionFromLiquidity({
+  poolInfo,
+  poolKeys,
   ownerPosition: positionAccount,
   ownerInfo: { useSOLBalance: true },   // required
-  base: "MintA",
-  baseAmount: new BN(5_000_000),
-  otherAmountMax: new BN(1_000_000_000),
-  txVersion: TxVersion.V0,              // no poolKeys member on this call
+  liquidity: new BN(new Decimal(quote.liquidity.toString()).mul(1 - slippage).toFixed(0)),
+  amountMaxA: amountA,
+  amountMaxB: new BN(new Decimal(quote.amountSlippageB.amount.toString()).mul(1 + slippage).toFixed(0)),
+  txVersion: TxVersion.V0,
 });
 
 await execute({ sendAndConfirm: true });
 ```
+
+Use `increasePositionFromLiquidity` with the position `getOwnerPositionInfo()` returns, as the demo repo does. `increasePositionFromBase` expects a `ClmmPoolPersonalPosition` with prices and amounts filled in.
 
 ## Decrease liquidity (and collect fees at the same time)
 
@@ -192,19 +214,19 @@ const { execute } = await raydium.clmm.decreaseLiquidity({
 await execute({ sendAndConfirm: true });
 ```
 
-To **collect fees and rewards only**, call `decreaseLiquidity` with `liquidity = new BN(0)`. The instruction's side-effect is settling `token_fees_owed_{0,1}` and `reward_amount_owed` and transferring them out — this is the only way to collect either.
+To **collect fees and rewards only**, call `decreaseLiquidity` with `liquidity = new BN(0)`. The instruction settles `token_fees_owed_{0,1}` and `reward_amount_owed` and transfers them out.
 
 To close the position entirely after zeroing liquidity and fees, pass `ownerInfo: { closePosition: true }` on the final `decreaseLiquidity` call. The SDK appends `ClosePosition` and burns the NFT.
 
 <Warning>
-  **Restricted-issuer positions require a compatible close builder.** These positions have a frozen NFT token account. `ClosePosition` must append the position's pool ID as the first remaining account so CLMM can thaw the account before burning it. The program-source branch does not include an SDK change. Confirm that your SDK release explicitly supports the frozen close path before enabling restricted-issuer position creation.
+  **Restricted-issuer positions require a compatible close builder.** These positions have a frozen NFT token account. `ClosePosition` must append the position's pool ID as the first remaining account so CLMM can thaw the account before burning it. SDK `0.2.87-alpha` does this on every close: `closePositionInstructions` passes `poolInfo.id` as that account. Older SDK releases may not.
 </Warning>
 
 For a direct Anchor client, keep the declared accounts unchanged and append the pool:
 
+This example targets Solana `mainnet-beta` and was checked against CLMM source `6d7a0f82` on 2026-11-22. See [program addresses](/reference/program-addresses).
+
 ```ts
-// CLMM program: see reference/program-addresses; source ecb1577;
-// Solana mainnet-beta; last verified 2026-08-13.
 await program.methods
   .closePosition()
   .accounts({
@@ -300,54 +322,78 @@ const { execute } = await raydium.clmm.swap({
 await execute({ sendAndConfirm: true });
 ```
 
-The simulation walks the tick map off-chain with the same logic as the on-chain program and returns the amount out (`amountCalculated`) plus the exact account list the swap will touch (`accounts`).
+The simulation walks the tick map off-chain with the same logic as the on-chain program, including the pool's fee side, the dynamic fee and limit-order fills. It returns the amount out (`amountCalculated`) plus the exact account list the swap will touch (`accounts`).
+
+<Warning>
+  SDK `0.2.87-alpha` has two relevant limitations. Its dynamic-fee calculation can throw when `volatility_accumulator × tick_spacing > 94_906_265` instead of returning the program's capped rate. Its zero-liquidity fee split also omits the LP remainder from the simulated protocol fee; swap amounts are unaffected by that second defect. See [Math](/products/clmm/math#dynamic-fee-derivation) and [Fees](/products/clmm/fees#per-swap-fee-split).
+</Warning>
 
 Always pass the `remainingAccounts` the simulation returns: too few and the swap reverts mid-walk with `NotEnoughTickArrayAccount`; stale ones just waste compute.
 
 <Note>
-  `PoolUtils.computeAmountOutFormat` still exists, but it needs a `ComputeClmmPoolInfo` (the
-  `computePoolInfo` from `getPoolInfoFromRpc`, not an API pool object) plus two more required
-  arguments — `tickarrayBitmapExtension` and `blockTimestamp` — and there is no
-  `raydium.clmm.fetchTickArrays` method (`fetchTickArrays` is a free function; the module-level
-  helpers are `PoolUtils.fetchMultiplePoolTickArrays` and the `tickData` / `tickArrays` returned by
-  `getPoolInfoFromRpc`).
+  `PoolUtils.computeAmountOutFormat` takes a `ComputeClmmPoolInfo` (the `computePoolInfo` from
+  `getPoolInfoFromRpc`) plus `tickarrayBitmapExtension` and `blockTimestamp`. For tick arrays, use
+  `PoolUtils.fetchMultiplePoolTickArrays` or the `tickData` / `tickArrays` that
+  `getPoolInfoFromRpc` returns.
 </Note>
 
 ## Create a customizable CLMM pool
 
-`createCustomizablePool` is the entry point that exposes the dynamic-fee and single-sided-fee toggles at pool-creation time. It takes `createPool`'s shape plus **two** additions:
+The customizable-pool builders expose dynamic fees and single-sided fee collection. Use `createCustomizablePool` by default. It creates the canonical pool for a `(config, mint0, mint1)` triple:
 
 ```ts
-import { CLMM_PROGRAM_ID, CollectFeeOn } from "@raydium-io/raydium-sdk-v2";
+import { CLMM_PROGRAM_ID } from "@raydium-io/raydium-sdk-v2";
 
 const dynamicFeeConfigs = await raydium.api.getClmmDynamicConfigs();    // GET /main/clmm-dynamic-config
 const dynamicFeeConfig  = dynamicFeeConfigs.find((c) => c.index === 0); // pick a calibration tier
 
-const { execute, extInfo } = await raydium.clmm.createCustomizablePool({
+const customizablePoolParams = {
   programId: CLMM_PROGRAM_ID,
   mint1:     mintA,
   mint2:     mintB,
   ammConfig,
   initialPrice,
-  // The two additions:
-  collectFeeOn:      CollectFeeOn.TokenOnlyB,   // FromInput | TokenOnlyA | TokenOnlyB
+  collectFeeOnMint:  new PublicKey(mintB.address),
   dynamicFeeConfig:  new PublicKey(dynamicFeeConfig!.id),
   txVersion: TxVersion.V0,
-});
+};
+
+const { execute, extInfo } = await raydium.clmm.createCustomizablePool(
+  customizablePoolParams,
+);
 
 await execute({ sendAndConfirm: true });
 console.log("Customizable pool:", extInfo.address.id);   // base58 string
 ```
 
+`collectFeeOnMint` must be one of the pool's two mints. The SDK sorts the mints and maps your selection to the on-chain `Token0Only` or `Token1Only` mode. Omit it to use `FromInput`. The old `collectFeeOn` SDK parameter is deprecated and rejected; the on-chain `CollectFeeOn` enum still exists.
+
 <Warning>
-  There is no `enableDynamicFee` and no `dynamicFeeConfigId` parameter, and no `startTime`.
-  **Supplying `dynamicFeeConfig` is what enables dynamic fees** — omit it and you get a static-fee
-  pool, with no error. Note also that the SDK enum members are `TokenOnlyA` / `TokenOnlyB`, whereas
-  the on-chain Rust enum spells them `Token0Only` / `Token1Only`; the numeric values match
-  (`FromInput` = 0).
+  **Supplying `dynamicFeeConfig` enables dynamic fees.** Omit it for a static-fee pool. The builder has no `enableDynamicFee`, `dynamicFeeConfigId` or `startTime` parameter.
 </Warning>
 
-`createPool` continues to work for the default-fee, no-dynamic-fee path. Use `createCustomizablePool` whenever you need either knob. See [`products/clmm/instructions`](/products/clmm/instructions) for the on-chain account list.
+### Create an additional seed-indexed pool
+
+Use `createCustomizablePoolV2` only when you want another pool for the same configuration and mint pair. Its pool PDA includes a nonzero `seed_index`, so the new pool gets a different address from the canonical one. The builder takes the same parameters as `createCustomizablePool`. The upstream `createCustomizablePool.ts` demo calls this builder.
+
+```ts
+const { execute: executeV2, extInfo: extInfoV2 } =
+  await raydium.clmm.createCustomizablePoolV2(customizablePoolParams);
+
+await executeV2({ sendAndConfirm: true });
+console.log("Seed-indexed pool:", extInfoV2.address.id);   // base58 string
+```
+
+<Warning>
+  **V2 derives a different pool address.** In SDK `0.2.87-alpha`, the V2 builder checks the first 100 nonzero seed indexes and selects the first available one; that limit is SDK behaviour, and the program accepts higher indexes. Use `createCustomizablePool` when you intend to create the canonical pool.
+
+  The builder takes no seed-index parameter. In two cases it builds a transaction that fails, because a pool already exists at the index it picks ([SDK issue #235](https://github.com/raydium-io/raydium-sdk-V2/issues/235)):
+
+  - If indexes 1 to 100 are all taken, it falls back to index 1. The program would accept 101 or higher.
+  - With `forerunCreate: true`, it skips the check and always uses index 1. Don't use that option for a configuration and mint pair that already has a seed-indexed pool.
+</Warning>
+
+Ordinary `createPool` continues to work for default-fee pools. See [`products/clmm/instructions`](/products/clmm/instructions) for the distinct on-chain `CreateCustomizablePool` and `CreateCustomizablePoolV2` account lists.
 
 ## Limit orders
 
@@ -355,7 +401,7 @@ A limit order parks user input at a single tick and is filled FIFO when a swap c
 
 ### Open a limit order
 
-There is no per-pool limit-order config account and no `getClmmLimitOrderConfigs()` helper — orders are keyed by tick.
+Orders are keyed by tick.
 
 ```ts
 import {
@@ -376,8 +422,8 @@ const orderData = getOrderTick({
   price: targetPrice,
 });
 
-// A sell order must sit above the current tick; a buy order below it.
-if (orderData.tick < rpcData.tickCurrent) throw new Error("sell price must be > current price");
+// A sell order must sit strictly above the current tick; a buy order strictly below it.
+if (orderData.tick <= rpcData.tickCurrent) throw new Error("sell price must be > current price");
 
 const { execute, extInfo } = await raydium.clmm.openLimitOrder({
   poolInfo,
@@ -419,12 +465,12 @@ await raydium.clmm.decreaseLimitOrder({
 }).then((b) => b.execute({ sendAndConfirm: true }));
 ```
 
-`decreaseLimitOrder` can only remove from the **unfilled** portion of the order; the filled portion is locked until settlement. Both instructions revert with `InvalidOrderPhase` if the order has already been fully filled.
+`decreaseLimitOrder` settles any filled output first, then removes up to `amount` from the **unfilled** portion. On a fully filled order it just pays out the output and removes nothing. `increaseLimitOrder` reverts with `InvalidOrderPhase` as soon as the order's cohort has started filling.
 
 ### Settle a filled order
 
 ```ts
-// settleLimitOrder takes ONLY the order PDA — no poolInfo, no poolKeys.
+// settleLimitOrder takes only the order PDA.
 await raydium.clmm.settleLimitOrder({
   limitOrder,
   txVersion: TxVersion.V0,
@@ -538,19 +584,19 @@ Remaining-account order for `SwapV2`:
 [tick_array_bitmap_extension?, tick_array_0, tick_array_1, …]
 ```
 
-If the swap never needs the extension, omit it; otherwise it is the first remaining account.
+If the swap never needs the extension, omit it. The program classifies recognized remaining accounts by data length, so the extension may sit anywhere. It preserves the encounter order of tick arrays, which must stay in walk order starting with the array that holds the current tick.
 
 ## Common pitfalls
 
 - **Off-spacing tick endpoints** → `TickAndSpacingNotMatch`. Always snap via `TickUtil.getPriceAndTick` (singular `TickUtil`).
 - **Not enough tick arrays supplied in `SwapV2`** → `NotEnoughTickArrayAccount`. Take the list from `swapInternal(...).accounts`.
-- **Full-range position without the bitmap extension** → the extension PDA must be writable; the SDK handles this automatically.
-- **Mistaking `sqrt_price_x64` for `price`** → a factor-of-2 confusion here is particularly painful. When in doubt, let the SDK compute it from a human-readable price.
+- **Position endpoints outside the inline bitmap** → pass the bitmap-extension PDA as writable. A full-range position needs it only when its endpoint arrays fall outside inline coverage; at tick spacing 15 or greater, the full range fits inline. The SDK handles this automatically.
+- **Mistaking `sqrt_price_x64` for `price`** → `sqrt_price_x64` is `sqrt(price) × 2^64`. Let the SDK compute it from a human-readable price.
 - **Collecting rewards too eagerly** → each collect is a zero-liquidity `DecreaseLiquidity` and costs one transaction. Batch via `harvestAllRewards` across many positions, and remember its `execute` needs `{ sequentially: true }`.
 - **Closing NFT accounts yourself** → `ClosePosition` burns the NFT and closes its ATA. It also closes a Token-2022 NFT mint; a classic SPL Token mint remains at supply zero because that program cannot close mints. Do not close supported accounts separately or the instruction will revert.
 - **Opening a limit order at a non-spaced tick** → `TickAndSpacingNotMatch`. Always quantize via the exported `getOrderTick` helper.
-- **Calling `decreaseLimitOrder` on a fully-filled order** → `InvalidOrderPhase`. Use `settleLimitOrder` then `closeLimitOrder` instead.
-- **Expecting an `enableDynamicFee` flag** → there is none. Omitting `dynamicFeeConfig` simply creates a static-fee pool, silently and with no error. If you wanted dynamic fees, pass the config account's `PublicKey`, picked from `/main/clmm-dynamic-config`.
+- **Calling `increaseLimitOrder` after the order started filling** → `InvalidOrderPhase`. Open a new order instead. For a filled order, `settleLimitOrder` then `closeLimitOrder`; `closeLimitOrder` fails with `InvalidLimitOrderAmount` until the fill has been settled.
+- **Enabling dynamic fees** → pass the `DynamicFeeConfig` account's `PublicKey` as `dynamicFeeConfig`, picked from `/main/clmm-dynamic-config`. Without it the pool is created with a static fee and no error.
 
 ## Where to go next
 
