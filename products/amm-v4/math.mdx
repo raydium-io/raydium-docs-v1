@@ -1,6 +1,6 @@
 ---
 title: "AMM v4 math"
-description: "Constant-product invariant with AMM v4's fee convention, reserve-to-orderbook price conversion, target-order grid construction, and the PnL settlement step."
+description: "Constant-product invariant with AMM v4's fee convention, swap, deposit and withdraw formulas, protocol-fee settlement, and current OpenBook behavior."
 ---
 
 ## The invariant
@@ -14,16 +14,16 @@ pc_reserve   = pc_vault_balance   - accrued_pnl_pc
 
 Two things to notice:
 
-1. Reserves are now **vault-only**. The historical open-order term (tokens the pool had escrowed as OpenBook limit orders) has been dropped — it was zero in practice long before the removal. You can compute `k` directly from the on-chain vault balances.
-2. The PnL accrual (`need_take_pnl_*`) is subtracted so the curve is conserved when the admin sweeps fees. Same principle as CPMM's `protocol_fees_*` exclusion.
+1. Reserves are **vault-only**, so you can compute `k` directly from the vault balances.
+2. Booked protocol PnL (`need_take_pnl_*`) is subtracted, so sweeping it leaves the curve unchanged.
 
-The program computes this via `calc_total_without_take_pnl_no_orderbook` (the old orderbook-aware variant is gone).
+The program computes the reserves with `calc_total_without_take_pnl_no_orderbook`.
 
-Every `Swap*` operation enforces `k' ≥ k` after adding the LP's fee share back into the reserves.
+The swap calculation keeps `k' ≥ k`: it computes the output from the after-fee input, rounds the output down, and deposits the full input into the vault. The swap handlers have no separate `k` check.
 
 ## Fee convention
 
-AMM v4 uses **ratio fees** (numerator/denominator pairs) rather than the `1/1_000_000` convention of CPMM / CLMM. The on-chain `Fees` struct (see [`Fees::initialize`](https://github.com/raydium-io/raydium-amm/blob/master/program/src/state.rs) in the program source) defaults to:
+AMM v4 uses **ratio fees** (numerator/denominator pairs) rather than the `1/1_000_000` convention of CPMM / CLMM. The on-chain `Fees` struct (see [`Fees::initialize`](https://github.com/raydium-io/raydium-amm/blob/9c54069c6bd86d52cd6622705b98c274ee33ba4a/program/src/state.rs) in the program source) defaults to:
 
 ```
 Fees {
@@ -31,10 +31,10 @@ Fees {
   min_separate_denominator:  10_000,   //  5/10_000 = 0.05%
 
   trade_fee_numerator:      25,
-  trade_fee_denominator:    10_000,    // 25/10_000 = 0.25% — used for OpenBook limit-order pricing
+  trade_fee_denominator:    10_000,    // 25/10_000 = 0.25% — legacy (set the OpenBook grid's prices)
 
   pnl_numerator:            12,
-  pnl_denominator:          100,       // 12/100   = 12%   — protocol's share OF the swap fee
+  pnl_denominator:          100,       // 12/100 = 12% of growth calculated by calc_take_pnl
 
   swap_fee_numerator:       25,
   swap_fee_denominator:     10_000,    // 25/10_000 = 0.25% — gross fee on AMM-path swaps
@@ -44,72 +44,89 @@ Fees {
 Interpretation (published mainnet defaults):
 
 - **Total swap fee:** `swap_fee = amount_in × 25 / 10_000 = 0.25%` of the gross input.
-- **Protocol share:** `pnl_numerator / pnl_denominator = 12 / 100 = 12%` **of the swap fee**, which works out to `0.25% × 12% = 0.03%` of volume. This share accrues to the PnL counters and is swept by `WithdrawPnl`.
-- **LP share:** the remaining `88%` of the swap fee, which works out to `0.25% × 88% = 0.22%` of volume. Stays in the pool and inflates `k`.
+- **Protocol share:** `pnl_numerator / pnl_denominator = 12 / 100` by default, applied to the pool growth that `calc_take_pnl` calculates. The whole fee stays in the reserves and raises `k` until PnL is next realised (see [Settlement step](#settlement-step-pnl)). The commonly quoted `0.03%` of volume is an economic fee equivalent, not a per-swap deduction.
+- **LP share:** LPs keep the growth left after PnL settlement, an economic equivalent of about `0.22%` of volume under the default parameters.
 - **No fund share.** AMM v4 does not have the CPMM/CLMM fund-fee split.
-
-Note that `pnl_numerator / pnl_denominator` is a fraction **of the fee**, not of trade volume — a common misreading of these field names.
 
 `trade_fee_numerator / trade_fee_denominator` (also `25 / 10_000`) was historically used by the OpenBook integration when computing fee-inclusive prices for the AMM's limit-order grid. With the OpenBook code removed, this field is vestigial; the active swap fee is `swap_fee_*`.
 
-Deviations from these defaults are rare but do exist on a handful of legacy pools; always read the fees from `AmmInfo.fees` before quoting.
+The admin can change these values per pool with `SetParams`; always read the fees from `AmmInfo.fees` before quoting.
 
 ## Direct swap math (AMM path)
 
-The simplest case: user swaps against the pool's vaults without interacting with OpenBook. The pool's internal reserves (including on-book allocations) are the denominator.
+A swap trades against the pool's reserves: each vault balance minus its `need_take_pnl_*`.
 
 **SwapBaseIn (exact input):**
 
 ```
-amount_after_fee = amount_in − ceil(amount_in × swap_fee_numerator / swap_fee_denominator)
-amount_out = amount_after_fee × out_reserve
-           / (in_reserve + amount_after_fee)
-require(amount_out >= minimum_amount_out)
+swap_fee         = ceil(amount_in × swap_fee_numerator / swap_fee_denominator)
+amount_after_fee = amount_in − swap_fee
+amount_out       = floor(amount_after_fee × out_reserve / (in_reserve + amount_after_fee))
+require(amount_out >= minimum_amount_out)   // else ExceededSlippage
+require(amount_out > 0)                     // else InvalidInput
+require(amount_out < out_reserve)           // else InsufficientFunds
 ```
 
-The reserves used here are the vault balances (minus accrued PnL). Historically the formula also added the tokens the AMM had locked into OpenBook orders; **that term has been removed** — the effective reserves now equal the raw vault balances less pending PnL. The `MonitorStep` / implicit-settle path that used to refresh the OpenBook side has been removed.
+The full `amount_in`, fee included, moves into the input vault.
 
 **SwapBaseOut (exact output):**
 
 ```
-amount_in_after_fee = ceil(in_reserve × amount_out / (out_reserve − amount_out))
-amount_in_gross     = ceil(amount_in_after_fee × swap_fee_denominator
-                            / (swap_fee_denominator − swap_fee_numerator))
-require(amount_in_gross <= maximum_amount_in)
+amount_in_before_fee = ceil(in_reserve × amount_out / (out_reserve − amount_out))
+amount_in            = ceil(amount_in_before_fee × swap_fee_denominator
+                             / (swap_fee_denominator − swap_fee_numerator))
+require(amount_in <= max_amount_in)         // else ExceededSlippage
 ```
+
+The first line is the curve's price for `amount_out` before any fee. The second grosses it up so that the amount left after the fee equals it.
 
 ## Order-book interaction (historical)
 
-<Note>
-  **Removed.** The grid construction described in this section reflects how AMM v4 *originally* mirrored the curve onto an OpenBook market. The OpenBook integration — including the `MonitorStep` crank and the `build_orders` grid logic — has been **removed from the program** (2026-07 upgrade). The math below is preserved purely as historical context for what the on-chain `target_orders` / `amm_open_orders` accounts were once sized for.
-</Note>
-
-Separately from user swaps, AMM v4 historically placed a **grid** of limit orders on the OpenBook market. The grid was computed from `AmmInfo` parameters:
-
-- **`depth`** — number of price levels per side.
-- **`amount_wave`** — base unit of size per level.
-- **`min_size`**, **`coin_lot_size`**, **`pc_lot_size`** — OpenBook market constraints.
-- **`state_data.swap_acc_coin_fee`**, **`swap_acc_pc_fee`** — cumulative fee counters since last `TakePnl`.
-
-The program derives per-level prices by walking out from the current curve price in constant-ratio steps:
-
-```
-price_level(k) = curve_price × (1.0001 ^ k)       # conceptually
-size_level(k)  = amount_wave × f(depth, k)        # tapered by depth
-```
-
-The exact prices and sizes are determined by `target_orders` computed in `build_orders` and compared with `amm_open_orders` each `MonitorStep`. Any divergence results in cancellations + new posts. Freshly filled orders on OpenBook settle into the pool vaults on the next operation that refreshes the OpenBook side.
-
-Integrators rarely need to compute the grid — the Raydium keeper maintains it — but it is useful to know that:
-
-- A pool with significant **on-book** liquidity has that liquidity contributing to `k`, not sitting idle.
-- A stale OpenBook market (event queue full, cranks blocked) prevents grid updates; the AMM can then quote prices that diverge from the visible order book until the next crank.
+AMM v4 swaps against its own vaults. `MonitorStep` returns `InvalidInstruction`. `TargetOrders` holds the settlement baseline (`calc_pnl_x`, `calc_pnl_y`).
 
 ## Settlement step (PnL)
 
-The 0.03% protocol share accrues into `state_data.need_take_pnl_coin` and `state_data.need_take_pnl_pc`. `TakePnl` moves these amounts out of the vaults to the admin-specified destination, then zeroes the counters.
+The whole swap fee stays in the reserves and raises `k`. `calc_take_pnl` realises the protocol's share later; `Deposit`, `Withdraw` and `WithdrawPnl` call it before doing anything else (`Withdraw` skips it while the pool is `WithdrawOnly`). It compares the reserves with the baseline stored in `TargetOrders` (`calc_pnl_x`, `calc_pnl_y`; see [accounts](/products/amm-v4/accounts#targetorders)):
 
-Crucial property: reserves in the invariant are always computed **minus** accrued PnL, so `TakePnl` does not move the curve. This matches the CPMM convention.
+```
+// x = pc reserve, y = coin reserve, both normalized to sys_decimal_value = 10^max(pc_decimals, coin_decimals)
+last_k   = calc_pnl_x × calc_pnl_y
+x2       = isqrt(floor(last_k × x / y))   // the reserves at today's price if k had not grown
+y2       = floor(x2 × y / x)
+pnl_pc   = floor(restore_pc(x − x2)   × pnl_numerator / pnl_denominator)
+pnl_coin = floor(restore_coin(y − y2) × pnl_numerator / pnl_denominator)
+// restore_*(v) = floor(v × 10^decimals / sys_decimal_value), back to the mint's own units
+```
+
+If both amounts are non-zero, they are added to `need_take_pnl_pc` / `need_take_pnl_coin` and so leave the curve's reserves. If either rounds to zero, nothing is booked. If `x · y` is below the baseline, the call fails with `CalcPnlError`. The instruction then rewrites the baseline to the reserves it leaves behind, so growth that rounded to nothing stays with LPs.
+
+`WithdrawPnl` runs this step first, then transfers the full `need_take_pnl_*` to the destination accounts and zeroes the counters. Booking takes tokens out of the reserves, so **`k` falls at each settlement**. The step takes `pnl_numerator / pnl_denominator` (12% by default) of each reserve's growth since the baseline. That is the same fraction of the growth in `√k`, and slightly more of the growth in `k`: 12.03% of 1% growth, 15.52% of 300%. The price moves only by rounding. The sweep leaves `k` and the price unchanged, because the reserves already exclude `need_take_pnl_*`.
+
+## Deposit and withdraw math
+
+Both run the settlement step first. `Withdraw` skips it while the pool's status is `WithdrawOnly`.
+
+**Deposit** (`base_side = 0` fixes the coin side; `1` is the mirror image with pc fixed):
+
+```
+deduct_coin = max_coin_amount
+deduct_pc   = ceil(max_coin_amount × pc_reserve / coin_reserve)
+require(deduct_pc <= max_pc_amount)              // else ExceededSlippage
+require(deduct_pc >= other_amount_min, if set)   // else ExceededSlippage
+mint_lp     = floor(deduct_coin × lp_amount / coin_reserve)
+```
+
+The paired side rounds up, so the depositor never underpays, and the minted LP rounds down. Deposits into a pool whose `lp_amount` is `0` fail with `NotAllowZeroLP`.
+
+**Withdraw** (burning `amount` LP):
+
+```
+coin_out = floor(amount × coin_reserve / lp_amount)
+pc_out   = floor(amount × pc_reserve / lp_amount)
+require(coin_out >= min_coin_amount && pc_out >= min_pc_amount, if both set)   // else ExceededSlippage
+```
+
+`amount` must be below `lp_amount` (`NotAllowZeroLP` otherwise). Both outputs must be non-zero (`InvalidInput`) and below the raw vault balances (`TakePnlError`).
 
 ## Worked example
 
@@ -117,7 +134,7 @@ Pool state:
 
 - `coin_reserve = 1_000_000_000_000` (1,000,000 coin-side; 6 decimals)
 - `pc_reserve   = 2_000_000_000_000` (2,000,000 pc-side; 6 decimals)
-- Fees: default `swap_fee = 25/10_000` (0.25% of volume) and `pnl = 12/100` — the stored `Fees` ratio is 12/100, i.e. 12% *of the swap fee*, which works out to 0.03% of volume.
+- Fees: default `swap_fee = 25/10_000` (0.25% of volume) and `pnl = 12/100`, applied to the growth calculated at settlement.
 
 User: `SwapBaseIn` exact-input `1_000_000_000` coin (1,000 coin).
 
@@ -131,41 +148,48 @@ amount_out = amount_after_fee * pc_reserve
            / (1_000_000_000_000 + 997_500_000)
            = 1_993_011_970  (1,993.012 pc)
 
-// Of the 2_500_000 swap fee:
-pnl_share = 2_500_000 * 12 / 100 = 300_000    (goes to protocol via need_take_pnl_coin)
-lp_share  = 2_500_000 − 300_000  = 2_200_000  (stays in coin_reserve)
+// The swap books no PnL: the whole input, fee included, enters the coin vault.
+new coin_reserve = 1_000_000_000_000 + 1_000_000_000 = 1_001_000_000_000
+new pc_reserve   = 2_000_000_000_000 − 1_993_011_970 = 1_998_006_988_030
 
-new coin_reserve = 1_000_000_000_000 + 1_000_000_000                 = 1_001_000_000_000
-                   (of which 300_000 is accrued PnL)
-  curve coin_reserve = 1_001_000_000_000 − 300_000 = 1_000_999_700_000
-new pc_reserve   = 2_000_000_000_000 − 1_993_011_970                 = 1_998_006_988_030
-
-k' = curve_coin_reserve * new_pc_reserve
-   ≈ 2.000_004_396E24
+k' = new_coin_reserve * new_pc_reserve
+   ≈ 2.000_004_995E24
 k  = 1_000_000_000_000 * 2_000_000_000_000
    = 2.0E24
-k' > k   ✓
 ```
 
-The LP share (`2_200_000`) is not broken out anywhere — it is simply the residual that raises `k'`.
+The whole `2_500_000` fee is in the reserves. The protocol's share is booked only when the next `Deposit`, `Withdraw` or `WithdrawPnl` runs the settlement step. With 6-decimal mints `sys_decimal_value` is `10^6`, so normalization changes nothing:
+
+```
+x2       = sqrt(2.0E24 * 1_998_006_988_030 / 1_001_000_000_000) = 1_998_004_493_014
+y2       = x2 * 1_001_000_000_000 / 1_998_006_988_030          = 1_000_998_749_998
+pnl_pc   = (1_998_006_988_030 − 1_998_004_493_014) * 12 / 100  = 299_401
+pnl_coin = (1_001_000_000_000 − 1_000_998_749_998) * 12 / 100  = 150_000
+
+k after realisation ≈ 2.000_004_396E24
+```
+
+In this example, the protocol's economic fee equivalent is about 0.6 pc. Settlement takes it in both tokens, not as `300_000` coin. Integer rounding makes the realised amount differ from an exact 0.03% per-swap deduction. LPs keep the rest of the growth.
 
 ## Precision rules
 
-- Reserve multiplications use `u128`; final divisions round toward zero.
+- Reserve multiplications use 128-bit integers.
+- Swap outputs, minted LP and withdrawn amounts round down.
 - `swap_fee` rounds up (so the pool does not undercharge).
 - `amount_in` for `SwapBaseOut` rounds up (so the user does not underpay).
-- Pools with extreme reserve ratios can hit `ZeroTradingTokens` on very small inputs; same convention as CPMM.
+- The paired side of a `Deposit` rounds up (so the depositor does not underpay).
+- A swap whose input or output rounds to zero fails with `InvalidInput`. See [`reference/error-codes`](/reference/error-codes).
 
 ## Limitations vs CPMM
 
-- AMM v4's reserves are now vault-only, so you **can** quote directly from the vault balances (minus `need_take_pnl_*`) — the previous requirement to add the `open_orders.free` / `open_orders.locked` amounts no longer applies. The SDK / API quote remains the simplest option.
-- AMM v4 does not expose a structured on-chain TWAP. External consumers that want an AMM-v4-backed price must compute it themselves from trade logs.
+- You can quote directly from the vault balances minus `need_take_pnl_*`. The SDK or API quote is the simplest option.
+- AMM v4 has no on-chain TWAP. To build a price series, decode the `ray_log: <base64>` line that swaps, deposits and withdrawals emit. The payload is bincode: a `log_type` byte (`0` init, `1` deposit, `2` withdraw, `3` SwapBaseIn, `4` SwapBaseOut) followed by little-endian integer fields. A `SwapBaseIn` log carries `amount_in`, `minimum_out`, `direction` (`1` pc→coin, `2` coin→pc), `user_source`, `pool_coin`, `pool_pc` and `out_amount`, with the reserves taken before the swap. The V2 swaps emit the same records.
 - Token-2022 is not supported.
 
 ## Where to go next
 
 - [`products/amm-v4/instructions`](/products/amm-v4/instructions) — where `SwapBaseIn`, `Deposit`, etc. plug in.
-- [`products/amm-v4/fees`](/products/amm-v4/fees) — full fee mechanics, `TakePnl` details.
+- [`products/amm-v4/fees`](/products/amm-v4/fees) — full fee mechanics, `WithdrawPnl` details.
 - [`algorithms/constant-product`](/algorithms/constant-product) — the shared derivation.
 
 Sources:
