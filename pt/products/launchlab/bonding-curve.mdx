@@ -21,7 +21,7 @@ description: "As fórmulas de curva que o LaunchLab suporta, custo de compra e v
 | `base_supply_max` | Total de tokens base que a curva pode cunhar. |
 | `base_supply_graduation` | Tokens base que devem ser vendidos para atingir a graduação. Geralmente `0.8 × base_supply_max`; os 20% restantes se tornam o LP inicial do pool pós-graduação. |
 | `quote_reserve_target` | Quantidade de quote que dispara a graduação. Derivada em `Initialize` a partir dos parâmetros da curva + `base_supply_graduation`. |
-| `virtual_base` / `virtual_quote` | Sementes de reserva virtual para a curva constant-product. |
+| `virtual_base` / `virtual_quote` | Sementes de reserva virtual para a curva constant-product, a razão de preço para a curva fixed-price e as duas metades da inclinação Q128 para a curva linear-price. |
 | `migrate_type` | Deve ser `CPSWAP` para nova inicialização. Um valor AMM v4 armazenado é apenas estado legado. Veja [`instructions`](/pt/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Taxa do lado da compra, ex. `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Taxa do lado da venda. Geralmente igual à compra. |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (constante para todo s)
 
 Útil para lançamentos justos onde o time quer preços uniformes para todos os participantes independentemente de quando compram. A graduação é disparada quando `base_supply_graduation` foi vendido (a relação de custo linear torna `quote_reserve_target` simples de derivar).
 
-## Curva linear-price (`curve_type = 2`)
+## Curva linear-price
 
-O preço aumenta linearmente com `base_sold`:
+`curve_type = 2`. O preço aumenta linearmente com `base_sold`:
 
 ```
-price(s) = a · s     (a = inclinação, derivada de virtual_base / virtual_quote)
+price(s) = a · s     (a = inclinação)
 ```
 
 Custo integrado:
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 Quadrático em `base_sold` — compradores iniciais pagam próximo a zero, compradores tardios pagam substancialmente mais, com o preço marginal sempre subindo em uma inclinação fixa. A implementação on-chain fica em `curve/linear_price.rs`.
+
+### Armazenamento da inclinação
+
+Desde a atualização de 2026-12-07, a inclinação é um número de ponto fixo Q128.128. Ela é dividida entre os dois campos de parâmetro de `PoolState`:
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Antes da atualização, a inclinação era armazenada como um número Q64 apenas em `virtual_base`, com `virtual_quote` sem uso. Com fornecimentos realistas (`S` em torno de 1e14–1e16), essa inclinação era um inteiro de um dígito ou menos, e arredondá-la perdia uma grande parte da arrecadação. Um lançamento de 1B de tokens e 30 SOL alcançava apenas cerca de 24 SOL na venda total, e um lançamento de 10B de tokens arredondava a inclinação para 0 e não podia ser criado de forma alguma. Com 128 bits fracionários, o erro de arredondamento da arrecadação inteira fica abaixo de uma unidade de quote, então um pool totalmente vendido arrecada exatamente `F`.
+
+<Note>
+  **Indexadores:** para um pool linear-price, leia ambos os campos e combine-os como acima. Ler `virtual_base` sozinho como uma inclinação Q64 dá um preço cerca de 2^64 vezes menor. A mainnet não tinha pools linear-price no momento da mudança.
+</Note>
+
+### Fórmulas inteiras
+
+Todos os valores são `u64`. Produtos intermediários usam aritmética de 256 bits, e cada arredondamento favorece o pool:
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Como cada negociação paga a diferença de dois valores cumulativos arredondados, os arredondamentos para cima por negociação se cancelam em telescópio. Dividir uma compra em várias negociações custa o mesmo total que uma única negociação. `SellExactOut` rejeita uma solicitação que liberaria quote por zero base. Sem essa verificação, o excedente de arredondamento deixado por compras anteriores poderia ser retirado de graça.
+
+### A cauda plana
+
+`quote(x)` arredonda para cima, então o custo cumulativo alcança `F` um pouco antes de `x = S`. As últimas `tail ≈ S / (2F)` unidades base não adicionam quote. Por exemplo, um lançamento com fornecimento de 1B que arrecada 1 SOL tem uma cauda de 333,333 unidades base. Uma compra dentro da cauda custaria 0 quote, e toda compra deve pagar pelo menos 1 unidade de quote, então um preenchimento parcial ali é rejeitado. Uma compra que toma **todo** o restante da base é cobrada em uma unidade de quote e completa a arrecadação. Uma unidade é o valor justo arredondado para cima de toda a cauda ao preço de migração. Veja [Fim da curva](/pt/products/launchlab/instructions#end-of-the-curve).
+
+O preço de migração `(F − migrate_fee) / (supply − total_locked − S)` corresponde ao preço final da curva `a · S` dentro de 1 bps para arrecadações de 5,000 unidades de quote ou mais.
 
 ## Comparação de formas de curva
 

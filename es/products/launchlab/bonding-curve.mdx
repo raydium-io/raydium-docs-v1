@@ -21,7 +21,7 @@ description: "Las fórmulas de curva que LaunchLab soporta, costo de compra y ve
 | `base_supply_max` | Total de tokens base que la curva puede acuñar. |
 | `base_supply_graduation` | Tokens base que deben venderse para alcanzar la graduación. Generalmente `0.8 × base_supply_max`; el 20% restante se convierte en LP inicial del pool post-graduación. |
 | `quote_reserve_target` | Cantidad de quote que dispara la graduación. Se deriva en `Initialize` a partir de los parámetros de la curva + `base_supply_graduation`. |
-| `virtual_base` / `virtual_quote` | Semillas de reserva virtual para la curva constant-product. |
+| `virtual_base` / `virtual_quote` | Semillas de reserva virtual para la curva constant-product, la relación de precios para la curva de precio fijo, y las dos mitades de la pendiente Q128 para la curva de precio lineal. |
 | `migrate_type` | Debe ser `CPSWAP` para nueva inicialización. Un valor AMM v4 almacenado es solo estado heredado. Ver [`instructions`](/es/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Tarifa del lado de compra, p. ej. `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Tarifa del lado de venta. A menudo igual a la de compra. |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (constante para todo s)
 
 Útil para lanzamientos justos donde el equipo quiere precios uniformes para todos los participantes independientemente de cuándo compren. La graduación se dispara cuando `base_supply_graduation` ha sido vendido (la relación de costo lineal hace que `quote_reserve_target` sea sencillo de derivar).
 
-## Curva de precio lineal (`curve_type = 2`)
+## Curva de precio lineal
 
-El precio aumenta linealmente con `base_sold`:
+`curve_type = 2`. El precio aumenta linealmente con `base_sold`:
 
 ```
-price(s) = a · s     (a = pendiente, derivada de virtual_base / virtual_quote)
+price(s) = a · s     (a = pendiente)
 ```
 
 Costo integrado:
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 Cuadrático en `base_sold` — los compradores tempranos pagan casi cero, los compradores tardíos pagan sustancialmente más, con el precio marginal siempre aumentando a una pendiente fija. La implementación en cadena vive en `curve/linear_price.rs`.
+
+### Almacenamiento de la pendiente
+
+Desde la actualización del 2026-12-07 la pendiente es un número de punto fijo Q128.128. Está dividida entre los dos campos de parámetro de `PoolState`:
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Antes de la actualización la pendiente se almacenaba como un número Q64 solo en `virtual_base`, con `virtual_quote` sin uso. Con suministros realistas (`S` alrededor de 1e14–1e16) esa pendiente era un entero de un solo dígito o menos, y redondearla perdía una gran parte de la recaudación. Un lanzamiento de 1 mil millones de tokens y 30 SOL solo alcanzaba unos 24 SOL al agotarse, y un lanzamiento de 10 mil millones de tokens redondeaba la pendiente a 0 y no podía crearse en absoluto. Con 128 bits fraccionarios el error de redondeo de toda la recaudación está por debajo de una unidad de quote, así que un pool agotado recauda exactamente `F`.
+
+<Note>
+  **Indexadores:** para un pool de precio lineal, lee ambos campos y combínalos como se indica arriba. Leer `virtual_base` solo como una pendiente Q64 da un precio aproximadamente 2^64 veces demasiado bajo. En mainnet no había ningún pool de precio lineal en el momento del cambio.
+</Note>
+
+### Fórmulas con enteros
+
+Todas las cantidades son `u64`. Los productos intermedios usan aritmética de 256 bits, y cada redondeo favorece al pool:
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Como cada operación paga la diferencia entre dos valores acumulados redondeados, los redondeos hacia arriba por operación se telescopan. Dividir una compra en varias operaciones cuesta el mismo total que una sola. `SellExactOut` rechaza una solicitud que liberaría quote por cero base. Sin esa comprobación, el excedente de redondeo que dejaron las compras anteriores podría retirarse gratis.
+
+### La cola plana
+
+`quote(x)` redondea hacia arriba, así que el costo acumulado alcanza `F` poco antes de `x = S`. Las últimas `tail ≈ S / (2F)` unidades base no añaden quote. Por ejemplo, un lanzamiento de 1 mil millones de suministro que recauda 1 SOL tiene una cola de 333,333 unidades base. Una compra dentro de la cola costaría 0 quote, y cada compra debe pagar al menos 1 unidad de quote, así que allí se rechaza un llenado parcial. Una compra que toma **todo** el base restante se cobra una unidad de quote en su lugar y completa la recaudación. Una unidad es el valor razonable redondeado hacia arriba de toda la cola al precio de migración. Consulta [Fin de la curva](/es/products/launchlab/instructions#end-of-the-curve).
+
+El precio de migración `(F − migrate_fee) / (supply − total_locked − S)` coincide con el precio final de la curva `a · S` dentro de 1 bps para recaudaciones de 5,000 unidades de quote o más.
 
 ## Comparación de formas de curva
 

@@ -21,7 +21,7 @@ description: "Các công thức đường cong mà LaunchLab hỗ trợ, chi ph�
 | `base_supply_max` | Tổng số token base mà đường cong có thể phát hành. |
 | `base_supply_graduation` | Token base phải được bán để đạt tốt nghiệp. Thường là `0.8 × base_supply_max`; 20% còn lại trở thành LP ban đầu của pool sau tốt nghiệp. |
 | `quote_reserve_target` | Số lượng quote kích hoạt tốt nghiệp. Được dẫn xuất tại `Initialize` từ các tham số đường cong + `base_supply_graduation`. |
-| `virtual_base` / `virtual_quote` | Hạt giống virtual-reserve cho đường cong constant-product. |
+| `virtual_base` / `virtual_quote` | Hạt giống virtual-reserve cho đường cong constant-product, tỷ lệ giá cho đường cong fixed-price, và hai nửa của độ dốc Q128 cho đường cong linear-price. |
 | `migrate_type` | Phải là `CPSWAP` cho khởi tạo mới. Giá trị AMM v4 được lưu trữ chỉ là trạng thái cũ. Xem [`instructions`](/vi/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Phí phía mua, ví dụ `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Phí phía bán. Thường giống như mua. |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (không đổi cho tất cả s)
 
 Hữu ích cho các lần phát hành công bằng nơi nhóm muốn định giá thống nhất cho tất cả những người tham gia bất kể khi nào họ mua. Tốt nghiệp được kích hoạt khi `base_supply_graduation` đã được bán (mối quan hệ chi phí tuyến tính làm cho `quote_reserve_target` dễ dàng dẫn xuất).
 
-## Đường cong linear-price (`curve_type = 2`)
+## Đường cong linear-price
 
-Giá tăng tuyến tính với `base_sold`:
+`curve_type = 2`. Giá tăng tuyến tính với `base_sold`:
 
 ```
-price(s) = a · s     (a = slope, dẫn xuất từ virtual_base / virtual_quote)
+price(s) = a · s     (a = slope)
 ```
 
 Chi phí tích phân:
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 Bậc hai trong `base_sold` — những người mua sớm trả gần như không, những người mua muộn trả nhiều hơn đáng kể, với giá biên luôn tăng với một độ dốc cố định. Việc triển khai on-chain nằm trong `curve/linear_price.rs`.
+
+### Lưu trữ độ dốc
+
+Kể từ bản nâng cấp 2026-12-07, độ dốc là một số điểm cố định Q128.128. Nó được chia giữa hai trường tham số của `PoolState`:
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Trước bản nâng cấp, độ dốc được lưu dưới dạng số Q64 chỉ trong `virtual_base`, còn `virtual_quote` không được dùng. Với nguồn cung thực tế (`S` khoảng 1e14–1e16), độ dốc đó là một số nguyên một chữ số hoặc nhỏ hơn, và việc làm tròn nó làm mất một phần lớn của khoản gây quỹ. Một lần phát hành 1 tỷ token, 30 SOL chỉ đạt khoảng 24 SOL khi bán hết, và một lần phát hành 10 tỷ token làm tròn độ dốc về 0 và hoàn toàn không thể tạo được. Với 128 bit phần lẻ, sai số làm tròn của toàn bộ khoản gây quỹ nhỏ hơn một đơn vị quote, nên một pool bán hết thu đúng `F`.
+
+<Note>
+  **Người lập chỉ mục (indexers):** với một pool linear-price, hãy đọc cả hai trường và kết hợp chúng như trên. Đọc riêng `virtual_base` như một độ dốc Q64 sẽ cho giá thấp hơn khoảng 2^64 lần. Mainnet không có pool linear-price nào tại thời điểm thay đổi.
+</Note>
+
+### Công thức số nguyên
+
+Mọi số lượng đều là `u64`. Các tích trung gian dùng số học 256-bit, và mọi phép làm tròn đều có lợi cho pool:
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Vì mỗi giao dịch trả phần chênh lệch của hai giá trị tích lũy đã làm tròn, các lần làm tròn lên theo từng giao dịch triệt tiêu lẫn nhau. Chia một lần mua thành nhiều giao dịch tốn tổng chi phí như một giao dịch. `SellExactOut` từ chối yêu cầu nào sẽ giải phóng quote cho lượng base bằng 0. Nếu không có kiểm tra đó, phần dư làm tròn do các lần mua trước để lại có thể bị rút miễn phí.
+
+### Phần đuôi phẳng
+
+`quote(x)` làm tròn lên, nên chi phí tích lũy đạt `F` sớm hơn một chút so với `x = S`. Các đơn vị base cuối cùng, `tail ≈ S / (2F)`, không cộng thêm quote nào. Ví dụ, một lần phát hành cung 1 tỷ gây quỹ 1 SOL có phần đuôi 333,333 đơn vị base. Một lần mua nằm trong phần đuôi sẽ tốn 0 quote, mà mọi lần mua phải trả ít nhất 1 đơn vị quote, nên một lần khớp một phần ở đó bị từ chối. Một lần mua lấy **toàn bộ** base còn lại thì được tính một đơn vị quote và hoàn tất khoản gây quỹ. Một đơn vị đó là giá trị hợp lý đã làm tròn lên của toàn bộ phần đuôi tại giá di chuyển. Xem [Kết thúc đường cong](/vi/products/launchlab/instructions#end-of-the-curve).
+
+Giá di chuyển `(F − migrate_fee) / (supply − total_locked − S)` khớp với giá cuối đường cong `a · S` trong sai số 1 bps với các khoản gây quỹ từ 5,000 đơn vị quote trở lên.
 
 ## So sánh hình dạng đường cong
 

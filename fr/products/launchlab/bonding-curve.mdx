@@ -21,7 +21,7 @@ description: "Les formules de courbe que LaunchLab supporte, le coût d'achat et
 | `base_supply_max` | Total des jetons de base que la courbe peut émettre. |
 | `base_supply_graduation` | Jetons de base qui doivent être vendus pour atteindre la graduation. Généralement `0.8 × base_supply_max` ; les 20% restants deviennent le LP initial du pool post-graduation. |
 | `quote_reserve_target` | Montant de quote qui déclenche la graduation. Dérivé à `Initialize` à partir des paramètres de courbe + `base_supply_graduation`. |
-| `virtual_base` / `virtual_quote` | Graines de réserve virtuelle pour la courbe constant-product. |
+| `virtual_base` / `virtual_quote` | Graines de réserve virtuelle pour la courbe constant-product, le ratio de prix pour la courbe fixed-price, et les deux moitiés de la pente Q128 pour la courbe linear-price. |
 | `migrate_type` | Doit être `CPSWAP` pour une nouvelle initialisation. Une valeur AMM v4 stockée est un état hérité uniquement. Voir [`instructions`](/fr/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Frais côté achat, par ex. `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Frais côté vente. Souvent identiques aux frais d'achat. |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (constant pour tous les s)
 
 Utile pour les lancements équitables où l'équipe souhaite un prix uniforme pour tous les participants, quel que soit le moment de leur achat. La graduation se déclenche quand `base_supply_graduation` a été vendu (la relation de coût linéaire rend `quote_reserve_target` simple à dériver).
 
-## Courbe linear-price (`curve_type = 2`)
+## Courbe linear-price
 
-Le prix augmente linéairement avec `base_sold` :
+`curve_type = 2`. Le prix augmente linéairement avec `base_sold` :
 
 ```
-price(s) = a · s     (a = pente, dérivée de virtual_base / virtual_quote)
+price(s) = a · s     (a = pente)
 ```
 
 Coût intégré :
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 Quadratique en `base_sold` — les premiers acheteurs paient près de zéro, les derniers acheteurs paient beaucoup plus, le prix marginal augmentant toujours à une pente fixe. L'implémentation on-chain se trouve dans `curve/linear_price.rs`.
+
+### Stockage de la pente
+
+Depuis la mise à jour du 2026-12-07, la pente est un nombre à virgule fixe Q128.128. Elle est répartie sur les deux champs de paramètres de `PoolState` :
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Avant la mise à jour, la pente était stockée comme un nombre Q64 dans `virtual_base` seul, `virtual_quote` restant inutilisé. Avec des approvisionnements réalistes (`S` autour de 1e14–1e16), cette pente était un entier à un seul chiffre ou moins, et son arrondi perdait une grande part de la levée de fonds. Un lancement de 1B de jetons levant 30 SOL n'atteignait qu'environ 24 SOL à l'épuisement, et un lancement de 10B de jetons arrondissait la pente à 0 et ne pouvait pas être créé du tout. Avec 128 bits fractionnaires, l'erreur d'arrondi sur toute la levée est inférieure à une unité de quote, donc un pool entièrement vendu collecte exactement `F`.
+
+<Note>
+  **Indexeurs :** pour un pool linear-price, lisez les deux champs et combinez-les comme ci-dessus. Lire `virtual_base` seul comme une pente Q64 donne un prix environ 2^64 fois trop bas. Le réseau principal n'avait aucun pool linear-price au moment du changement.
+</Note>
+
+### Formules entières
+
+Tous les montants sont des `u64`. Les produits intermédiaires utilisent de l'arithmétique 256 bits, et chaque arrondi favorise le pool :
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Comme chaque échange paie la différence de deux valeurs cumulées arrondies, les arrondis supérieurs par échange se télescopent. Fractionner un achat en plusieurs échanges coûte le même total qu'un seul échange. `SellExactOut` rejette une demande qui libérerait du quote pour zéro base. Sans cette vérification, le surplus d'arrondi laissé par les achats précédents pourrait être retiré gratuitement.
+
+### La queue plate
+
+`quote(x)` arrondit au supérieur, donc le coût cumulé atteint `F` légèrement avant `x = S`. Les dernières `tail ≈ S / (2F)` unités de base n'ajoutent aucun quote. Par exemple, un lancement de 1B d'approvisionnement levant 1 SOL a une queue de 333 333 unités de base. Un achat dans la queue coûterait 0 quote, et chaque achat doit payer au moins 1 unité de quote, donc un remplissage partiel y est rejeté. Un achat qui prend **toute** la base restante est facturé une unité de quote et termine la levée de fonds. Une unité est la valeur juste de toute la queue arrondie au supérieur au prix de migration. Voir [Fin de la courbe](/fr/products/launchlab/instructions#end-of-the-curve).
+
+Le prix de migration `(F − migrate_fee) / (supply − total_locked − S)` correspond au prix de fin de courbe `a · S` à moins de 1 bps pour les levées de 5 000 unités de quote ou plus.
 
 ## Comparaison des formes de courbe
 

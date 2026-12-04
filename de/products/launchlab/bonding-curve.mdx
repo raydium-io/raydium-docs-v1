@@ -21,7 +21,7 @@ description: "Die Kurvenformeln, die LaunchLab unterstützt, geschlossene Formen
 | `base_supply_max` | Gesamtmenge an Base-Token, die die Kurve jemals prägen kann. |
 | `base_supply_graduation` | Base-Token, die verkauft werden müssen, um die Graduierung zu erreichen. Normalerweise `0.8 × base_supply_max`; die verbleibenden 20% werden zur initialen LP des Post-Graduierungs-Pools. |
 | `quote_reserve_target` | Quote-Menge, die die Graduierung auslöst. Wird bei `Initialize` aus den Kurvenparametern + `base_supply_graduation` hergeleitet. |
-| `virtual_base` / `virtual_quote` | Virtual-Reserve-Seeds für die Constant-Product-Kurve. |
+| `virtual_base` / `virtual_quote` | Virtual-Reserve-Seeds für die Constant-Product-Kurve, das Preisverhältnis für die Fixed-Price-Kurve und die beiden Hälften der Q128-Steigung für die Linear-Price-Kurve. |
 | `migrate_type` | Muss `CPSWAP` für neue Initialisierungen sein. Ein gespeicherter AMM v4-Wert ist nur Legacy-Status. Siehe [`instructions`](/de/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Gebühr auf der Kaufseite, z. B. `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Gebühr auf der Verkaufsseite. Oft gleich wie Kauf. |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (konstant für alle s)
 
 Nützlich für faire Launches, bei denen das Team einheitliche Preise für alle Teilnehmer unabhängig vom Kaufzeitpunkt möchte. Die Graduierung wird ausgelöst, wenn `base_supply_graduation` verkauft wurde (die lineare Kostenbeziehung macht die Herleitung von `quote_reserve_target` unkompliziert).
 
-## Linear-Price-Kurve (`curve_type = 2`)
+## Linear-Price-Kurve
 
-Der Preis steigt linear mit `base_sold`:
+`curve_type = 2`. Der Preis steigt linear mit `base_sold`:
 
 ```
-price(s) = a · s     (a = Steigung, hergeleitet aus virtual_base / virtual_quote)
+price(s) = a · s     (a = Steigung)
 ```
 
 Integrierte Kosten:
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 Quadratisch in `base_sold` — frühe Käufer zahlen nahe null, späte Käufer zahlen erheblich mehr, wobei der Grenzpreis immer mit einer festen Steigung ansteigt. Die On-Chain-Implementierung befindet sich in `curve/linear_price.rs`.
+
+### Speicherung der Steigung
+
+Seit dem Upgrade vom 2026-12-07 ist die Steigung eine Q128.128-Festkommazahl. Sie ist auf die beiden Parameterfelder von `PoolState` aufgeteilt:
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Vor dem Upgrade wurde die Steigung als Q64-Zahl allein in `virtual_base` gespeichert, während `virtual_quote` ungenutzt blieb. Bei realistischen Versorgungsmengen (`S` etwa im Bereich 1e14–1e16) war diese Steigung eine einstellige ganze Zahl oder weniger, und das Runden kostete einen großen Teil der Fundraising. Ein Launch mit 1 Mrd. Token und 30 SOL erreichte beim Ausverkauf nur etwa 24 SOL, und bei einem Launch mit 10 Mrd. Token rundete sich die Steigung auf 0 und er konnte überhaupt nicht erstellt werden. Mit 128 Nachkomma-Bits liegt der Rundungsfehler der gesamten Fundraising unter einer Quote-Einheit, sodass ein ausverkaufter Pool genau `F` einnimmt.
+
+<Note>
+  **Indexer:** Lesen Sie bei einem Linear-Price-Pool beide Felder und kombinieren Sie sie wie oben. Wenn Sie `virtual_base` allein als Q64-Steigung lesen, erhalten Sie einen Preis, der etwa 2^64-mal zu niedrig ist. Zum Zeitpunkt der Änderung gab es auf Mainnet keine Linear-Price-Pools.
+</Note>
+
+### Ganzzahlformeln
+
+Alle Beträge sind `u64`. Zwischenprodukte verwenden 256-Bit-Arithmetik, und jede Rundung begünstigt den Pool:
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Da jeder Trade die Differenz zweier gerundeter kumulativer Werte zahlt, heben sich die Aufrundungen pro Trade in einer Teleskopsumme auf. Einen Kauf in mehrere Trades aufzuteilen kostet insgesamt dasselbe wie ein einzelner Trade. `SellExactOut` lehnt eine Anfrage ab, die Quote für null Base freigeben würde. Ohne diese Prüfung könnte der von früheren Käufen hinterlassene Rundungsüberschuss kostenlos abgezogen werden.
+
+### Der flache Auslauf
+
+`quote(x)` rundet auf, daher erreicht die kumulative Kostenkurve `F` etwas vor `x = S`. Die letzten `tail ≈ S / (2F)` Base-Einheiten kosten keine Quote. Zum Beispiel hat ein Launch mit 1 Mrd. Versorgung, der 1 SOL einnimmt, einen Auslauf von 333.333 Base-Einheiten. Ein Kauf innerhalb des Auslaufs würde 0 Quote kosten, und jeder Kauf muss mindestens 1 Quote-Einheit zahlen, daher wird eine Teilfüllung dort abgelehnt. Ein Kauf, der die **gesamte** verbleibende Base nimmt, wird stattdessen mit einer Quote-Einheit belastet und schließt die Fundraising ab. Diese eine Einheit ist der aufgerundete faire Wert des gesamten Auslaufs zum Migrationspreis. Siehe [Ende der Kurve](/de/products/launchlab/instructions#end-of-the-curve).
+
+Der Migrationspreis `(F − migrate_fee) / (supply − total_locked − S)` stimmt bis auf 1 bps mit dem Endpreis der Kurve `a · S` überein, für Fundraising von 5.000 Quote-Einheiten oder mehr.
 
 ## Vergleich der Kurvenformen
 

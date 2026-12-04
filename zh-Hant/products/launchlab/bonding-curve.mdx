@@ -21,7 +21,7 @@ description: "LaunchLab 支援的曲線公式、買賣成本的閉式解、畢�
 | `base_supply_max` | 曲線可以鑄造的基礎代幣總量。 |
 | `base_supply_graduation` | 必須售出以達到畢業的基礎代幣。通常為 `0.8 × base_supply_max`；剩餘 20% 成為畢業後流動性池的初始 LP。 |
 | `quote_reserve_target` | 觸發畢業的報價金額。在 `Initialize` 時從曲線參數 + `base_supply_graduation` 推導。 |
-| `virtual_base` / `virtual_quote` | constant-product 曲線的虛擬準備金種子。 |
+| `virtual_base` / `virtual_quote` | constant-product 曲線的虛擬準備金種子、fixed-price 曲線的價格比率，以及 linear-price 曲線 Q128 斜率的兩個半部分。 |
 | `migrate_type` | 新初始化時必須為 `CPSWAP`。儲存的 AMM v4 值僅為舊版狀態。見 [`instructions`](/zh-Hant/products/launchlab/instructions)。 |
 | `fees.buy_numerator / buy_denominator` | 買方費用，例如 `100 / 10_000 = 1.00%`。 |
 | `fees.sell_numerator / sell_denominator` | 賣方費用。通常與買方相同。 |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (對所有 s 都是常數)
 
 適用於團隊希望所有參與者無論何時購買都有統一定價的公平啟動。當 `base_supply_graduation` 已售出時畢業觸發（線性成本關係使 `quote_reserve_target` 易於推導）。
 
-## Linear-price 曲線（`curve_type = 2`）
+## Linear-price 曲線
 
-價格隨 `base_sold` 線性增加：
+`curve_type = 2`。價格隨 `base_sold` 線性增加：
 
 ```
-price(s) = a · s     (a = 斜率，從 virtual_base / virtual_quote 推導)
+price(s) = a · s     (a = 斜率)
 ```
 
 整合成本：
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 在 `base_sold` 中是二次的——早期購買者支付接近零，晚期購買者支付更多，邊際價格始終以固定斜率上升。鏈上實現位於 `curve/linear_price.rs`。
+
+### 斜率儲存
+
+自 2026-12-07 升級起，斜率是 Q128.128 定點數。它拆分在兩個 `PoolState` 參數欄位中：
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+在升級之前，斜率僅以 Q64 數字儲存在 `virtual_base` 中，`virtual_quote` 未使用。在實際供應量下（`S` 約為 1e14–1e16），該斜率是個位數整數或更小，四捨五入會損失很大一部分募資。一次 10 億代幣、30 SOL 的啟動在售罄時僅達到約 24 SOL，而 100 億代幣的啟動會將斜率四捨五入為 0，根本無法建立。使用 128 個小數位後，整個募資的四捨五入誤差低於一個報價單位，因此售罄的池正好收取 `F`。
+
+<Note>
+  **索引器：** 對於 linear-price 池，讀取兩個欄位並如上組合。僅將 `virtual_base` 作為 Q64 斜率讀取會得到約低 2^64 倍的價格。變更時主網沒有 linear-price 池。
+</Note>
+
+### 整數公式
+
+所有金額都是 `u64`。中間乘積使用 256 位算術，且每次四捨五入都偏向池：
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+由於每筆交易支付兩個四捨五入累積值之差，每筆交易的四捨五入會望遠鏡式抵消。將一筆購買拆分為多筆交易與一筆交易的總成本相同。`SellExactOut` 拒絕會以零基礎代幣釋放報價的請求。如果沒有該檢查，先前買入留下的四捨五入盈餘可以被免費提取。
+
+### 平坦尾部
+
+`quote(x)` 向上四捨五入，因此累積成本會在 `x = S` 之前略微達到 `F`。最後 `tail ≈ S / (2F)` 個基礎單位不增加報價。例如，一次 10 億供應量、募資 1 SOL 的啟動，尾部為 333,333 個基礎單位。在尾部內買入將花費 0 報價，而每筆買入必須至少支付 1 個報價單位，因此該處的部分成交會被拒絕。購買**全部**剩餘基礎代幣的買入則改為收取一個報價單位並完成募資。一個單位是整個尾部在遷移價格下的四捨五入公允價值。請參閱[曲線終點](/zh-Hant/products/launchlab/instructions#end-of-the-curve)。
+
+遷移價格 `(F − migrate_fee) / (supply − total_locked − S)` 與曲線終點價格 `a · S` 在募資 5,000 個報價單位或以上時相差不超過 1 bps。
 
 ## 曲線形狀比較
 
