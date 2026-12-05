@@ -22,22 +22,22 @@ A tick corresponds to a 0.01% price move, or ~1 basis point. The mapping is:
 | `MAX_TICK = 443636` | ≈ `1.84e19` |
 | `MIN_TICK = -443636` | ≈ `5.42e-20` |
 
-`MIN_TICK` and `MAX_TICK` are chosen so that `sqrt_price_x64` fits in a `u128` at both ends. Every pool enforces that `tick_lower >= MIN_TICK` and `tick_upper <= MAX_TICK`. In practice the web UI clamps the range to something much narrower to prevent users from locking liquidity into unreachable ticks.
+`MIN_TICK` and `MAX_TICK` are chosen so that `sqrt_price_x64` fits in a `u128` at both ends. Every pool enforces that `tick_lower >= MIN_TICK` and `tick_upper <= MAX_TICK`.
 
 ## Tick spacing
 
 A pool's `AmmConfig` fixes a **tick spacing** — the only ticks a position is allowed to use as endpoints. If `tick_spacing = 60`, only ticks `…, −120, −60, 0, 60, 120, …` are valid. An attempt to open a position with endpoint `31` reverts with `TickAndSpacingNotMatch`.
 
-Common published spacings:
+Spacing belongs to the fee tier: one rate can exist at several spacings (see [Accounts → `AmmConfig`](/products/clmm/accounts#ammconfig)). The price step between allowed endpoints at each spacing in use:
 
-| Fee tier | `trade_fee_rate` | Tick spacing | Coarsest price step per tick position |
-|----------|------------------|--------------|---------------------------------------|
-| 0.01% | `100` | 1 | 0.01% |
-| 0.05% | `500` | 10 | 0.10% |
-| 0.25% | `2500` | 60 | 0.60% |
-| 1.00% | `10000` | 120 | 1.21% |
+| Tick spacing | Price step between allowed endpoints |
+|--------------|--------------------------------------|
+| 1 | 0.01% |
+| 10 | 0.10% |
+| 60 | 0.60% |
+| 120 | 1.21% |
 
-The coarser the spacing, the fewer tick arrays to initialize, the cheaper to open a wide position, and the blurrier the price boundary. Volatile pairs typically live in 120-spacing tiers; stables live in 1-spacing tiers.
+The coarser the spacing, the blurrier the price boundary, and the more price each tick array covers, so a new position is more likely to land in arrays that already exist. A position never pays for more than the two arrays holding its endpoints, whatever its width.
 
 ## Tick arrays
 
@@ -52,11 +52,11 @@ A position endpoint `t = 2040` at `tick_spacing = 60` lives in the tick array wi
 
 ### When an array is created
 
-A tick array is lazy: the **first** position that references any tick inside it initializes the array, paying the rent. Swaps do not initialize tick arrays — they skip over uninitialized arrays using the bitmap. There is no separate init-tick-array instruction: `OpenPosition*` and `IncreaseLiquidity*` call `TickArrayState::get_or_create_tick_array` internally and allocate a missing array at `payer`'s expense. You simply pass the tick-array PDA — even when it is still uninitialized and system-owned.
+A tick array is lazy: the **first** position or limit order that needs it initializes the array, paying the rent. `OpenPosition*` and `OpenLimitOrder` call `TickArrayState::get_or_create_tick_array` internally and allocate a missing array at the payer's expense, so you pass the tick-array PDA even when it is still uninitialized and system-owned. Swaps skip uninitialized arrays using the bitmap, and `IncreaseLiquidity*` uses the arrays that opening the position created.
 
 ### Tick arrays are not closed
 
-Once a tick array has been initialised, it persists for the life of the pool. The program does **not** expose a path to close a tick array, even after `initialized_tick_count` returns to zero. There is no rent recovery for tick arrays; the rent paid by the first position to touch an array is locked into that account permanently. This is a deliberate trade-off: re-using an existing tick array is free for every subsequent position, so a heavily-traded pool only pays the rent cost once per `(pool, start_tick_index)` slot regardless of churn.
+Once initialised, a tick array persists for the life of the pool, even after `initialized_tick_count` returns to zero, and its rent stays locked in the account. Every later position reuses it for free, so a pool pays that rent once per `(pool, start_tick_index)` slot.
 
 ### The bitmap
 
@@ -97,24 +97,24 @@ On every tick cross during a swap, the program adds `liquidity_net` (possibly ne
 
 ## Positions as NFTs
 
-A Raydium CLMM position is an NFT. Opening a position mints a brand-new mint with supply 1 into the caller's wallet, and the mint's authority is the CLMM program. The program keys position ownership to **whoever holds a balance in an ATA of that mint** at CPI time.
+A Raydium CLMM position is an NFT. Opening a position creates a new mint, mints its single token to the owner, and then removes the mint authority. The pool PDA stays as freeze authority. The program keys position ownership to **whoever signs as the authority of a token account holding that NFT**, ATA or not.
 
 Consequences:
 
-- **Positions are normally transferable.** A wallet can sell or airdrop a position by transferring the NFT. The new holder can then call `CollectRewards`, `IncreaseLiquidity`, etc. The exception is a position frozen under the restricted-issuer path below.
-- **Positions are addressable outside CLMM.** Marketplaces and wallets display positions like other NFTs. The SDK sets a reasonable `name`/`symbol` on the mint metadata.
+- **Positions are normally transferable.** A wallet can sell or airdrop a position by transferring the NFT. The new holder can then call `DecreaseLiquidity` to collect outstanding fees and rewards, `IncreaseLiquidity`, and other owner-authorized instructions. The exception is a position frozen under the restricted-issuer path below.
+- **Positions are addressable outside CLMM.** Marketplaces and wallets display positions like other NFTs. When `with_metadata` is set, the program itself writes the metadata: name `Raydium Concentrated Liquidity`, symbol `RCL`, and a URI under `dynamic-ipfs.raydium.io` keyed by the position account.
 - **A position's PDA is derived from the NFT mint.** You can find the `PersonalPositionState` without knowing who currently holds it.
 
 ### Restricted-issuer positions
 
-Every position NFT mint created after the 2026-08 upgrade records its CLMM `pool_state` as freeze authority. **This does not mean every new position is frozen.** For ordinary pools and every non-matching position, the NFT token account remains unfrozen and transferable. The pool PDA cannot sign outside the CLMM program, and CLMM exposes no general-purpose freeze instruction.
+Every position NFT mint created after the 2026-08 upgrade records its CLMM `pool_state` as freeze authority. **Only matching positions are frozen.** For ordinary pools and every non-matching position, the NFT token account stays unfrozen and transferable. The pool PDA signs only inside CLMM, which freezes accounts only on the path below.
 
 Freezing requires both of these conditions:
 
 1. The position is opened through `OpenPositionV2` or `OpenPositionWithToken22Nft`.
 2. At least one pool vault mint carries a freeze authority from the program's hardcoded restricted-issuer list.
 
-Only when both conditions hold does CLMM freeze the newly-created position NFT account immediately after minting. `OpenPosition` V1 does not apply this filter. See [`reference/program-addresses`](/reference/program-addresses#clmm-restricted-issuer-freeze-authorities) for the current list.
+Only when both conditions hold does CLMM freeze the newly-created position NFT account immediately after minting. `OpenPosition` V1 skips this filter. See [`reference/program-addresses`](/reference/program-addresses#clmm-restricted-issuer-freeze-authorities) for the current list.
 
 A frozen position:
 
@@ -123,7 +123,7 @@ A frozen position:
 - Can still increase or decrease liquidity and collect fees or rewards when the recorded owner signs.
 - Can still close. `ClosePosition` uses the pool PDA to thaw the NFT account, then burns the NFT and closes the position accounts in the same instruction.
 
-Existing positions are not migrated or frozen retroactively. Position NFT mints created before the upgrade retain their previous freeze-authority setting.
+Positions opened before the upgrade keep their previous freeze-authority setting.
 
 <Warning>
   A client closing a frozen position must append the position's `pool_state` as the first remaining account to `ClosePosition`. The declared IDL account list is unchanged, so older clients can open a frozen position successfully but later fail to close it with `AccountLack`. Update the close builder before supporting these pools.
@@ -131,7 +131,7 @@ Existing positions are not migrated or frozen retroactively. Position NFT mints 
 
 ### Token-2022 positions
 
-CLMM can mint a position NFT under classic SPL Token through `OpenPositionV2`, or under Token-2022 through `OpenPositionWithToken22Nft`. Both V2 paths inspect the pool vault mints and apply the same restricted-issuer freeze rule. `OpenPosition` V1 is the legacy classic-token path and cannot serve a pool with Token-2022 vault mints. Wallet and marketplace compatibility differs; Raydium's UI tracks both NFT programs.
+CLMM can mint a position NFT under classic SPL Token through `OpenPositionV2`, or under Token-2022 through `OpenPositionWithToken22Nft`. Both V2 paths inspect the pool vault mints and apply the same restricted-issuer freeze rule. `OpenPosition` V1 is the legacy path for pools whose vault mints are classic SPL tokens. Wallet and marketplace compatibility differs; Raydium's UI tracks both NFT programs.
 
 ## Allowed-range rules
 
@@ -140,7 +140,7 @@ At `OpenPosition` time the program enforces:
 1. `tick_lower < tick_upper`.
 2. `tick_lower % tick_spacing == 0` and `tick_upper % tick_spacing == 0`.
 3. `MIN_TICK <= tick_lower` and `tick_upper <= MAX_TICK`.
-4. The caller has supplied the tick-array PDAs containing `tick_lower` and `tick_upper`. They need not be initialized — the program creates a missing one itself.
+4. The caller has supplied the tick-array PDAs containing `tick_lower` and `tick_upper`. The program creates a missing one itself.
 5. The bitmap extension account, if this position extends into the extension range.
 
 If any check fails the instruction reverts with `TickInvalidOrder` (rule 1), `TickAndSpacingNotMatch` (rule 2), `InvalidTickIndex` (rule 3), or `MissingTickArrayBitmapExtensionAccount` (rule 5); `NotApproved` covers the separate case where `pool_state.status` has the open-position bit set. See [`reference/error-codes`](/reference/error-codes).
@@ -152,15 +152,14 @@ A position is **in range** when `tick_lower <= tick_current < tick_upper`. Only 
 An out-of-range position:
 
 - Holds 100% of *one* token. If `tick_current < tick_lower` — price **below** the range — the position is entirely **token0**; if `tick_current >= tick_upper` — price **above** the range — it is entirely **token1**. Price is quoted `token1/token0`, so a position walked through by a rising price ends up holding the quote asset.
-- Does **not** earn swap fees.
-- **Does** continue to accrue rewards if the pool's reward streams emit to out-of-range liquidity — but Raydium's default behavior is "emit only to in-range", matching the Uniswap v3 convention. See [`products/clmm/fees`](/products/clmm/fees).
+- Earns neither swap fees nor rewards. Reward growth uses the same inside/outside accumulators as fees, so only in-range liquidity accrues it. See [`products/clmm/fees`](/products/clmm/fees).
 
 LPs managing CLMM positions spend most of their attention keeping positions in range as price moves.
 
 ## Common integration pitfalls
 
 - **Off-spacing endpoints.** Code that computes a tick from a target price must snap to a multiple of `tick_spacing` before passing it to `OpenPosition`, or it reverts with `TickAndSpacingNotMatch`. The SDK helper is `TickUtil.getPriceAndTick({ price, mintADecimals, mintBDecimals, zeroForOne, tickSpacing })` (note: `TickUtil`, singular); home-grown math often skips the snap.
-- **Missing tick arrays.** Opening a wide position touches two tick arrays; forgetting to pass them as writable accounts reverts. They do not need to exist beforehand — the program creates a missing one — but the *account* must be in the list.
+- **Missing tick arrays.** Opening a position touches two tick arrays. Pass both as writable accounts, even when uninitialized; the program creates a missing one.
 - **Stale tick after a swap.** `tick_current` can cross many ticks in one swap. If your UX shows a "current tick" from one RPC call and then opens a position in a later one, the relative position vs the live price can be off by dozens of ticks. Re-fetch right before signing.
 - **Position NFTs with extra metadata.** If you build a wallet that recognizes Raydium positions, use the position PDA / program data and not a hardcoded metadata field. New position mints use the pool PDA as mint and freeze authority at creation; mint authority is removed after the single NFT is minted.
 - **Assuming every position is transferable.** Read the NFT token account's `isFrozen` state before showing transfer, marketplace, escrow, or Burn & Earn actions.

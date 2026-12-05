@@ -30,9 +30,9 @@ description: "Complete CLMM instruction reference: pool lifecycle, position mana
 | Position | `IncreaseLiquidity` / `IncreaseLiquidityV2` | Add liquidity to an existing position. |
 | Position | `DecreaseLiquidity` / `DecreaseLiquidityV2` | Remove liquidity; collects owed fees. |
 | Position | `ClosePosition` | Burn the NFT and close the `PersonalPositionState`. If the NFT account is frozen, first thaws it with the pool PDA supplied as a remaining account. |
-| Position | `CloseProtocolPosition` | Admin-only sweep for legacy `ProtocolPositionState` PDAs. The current program no longer creates or reads `ProtocolPositionState` — this instruction exists solely to reclaim rent on accounts created by older program versions. |
+| Position | `CloseProtocolPosition` | Admin-only. Reclaims rent on `ProtocolPositionState` PDAs created by older program versions. |
 | Swap | `Swap` / `SwapV2` | Constant-liquidity swap. Both variants apply dynamic fee, single-sided fee routing, and limit-order matching; the only difference is that `SwapV2` accepts Token-2022 mints (the V1 variant requires both vaults to be classic SPL Token). |
-| Swap | `SwapRouterBaseIn` | Multi-hop, used by the router. |
+| Swap | `SwapRouterBaseIn` | Exact-input multi-hop across several CLMM pools in one instruction. Raydium's AMM Routing program uses `SwapV2` for CLMM hops. |
 | Limit order | `OpenLimitOrder` | Place a sell order at a tick. Unfilled tokens sit on the tick; the matching engine fills them as price crosses. |
 | Limit order | `IncreaseLimitOrder` | Add to an existing open order. |
 | Limit order | `DecreaseLimitOrder` | Reduce or cancel an open order; pays out the unfilled remainder plus any output already settled. |
@@ -49,16 +49,16 @@ description: "Complete CLMM instruction reference: pool lifecycle, position mana
 | Admin | `CollectExcessLamports` | Sweep lamports above the rent-exempt minimum from one pool's `PoolState` and vaults, plus any CLMM-owned PDAs passed in. `admin` or the dedicated collect-lamports wallet. Added 2026-09. |
 
 <Note>
-  **There is no init-tick-array instruction, and none is needed.** A tick array is created *inside*
-  `OpenPosition*` / `IncreaseLiquidity*` by `TickArrayState::get_or_create_tick_array`, paid for by
-  `payer`. Pass the (possibly still-uninitialized, system-owned) tick-array PDA as
-  `tick_array_lower` / `tick_array_upper` and the program allocates it if it is missing.
-  `OpenLimitOrder` does the same for its single `tick_array`.
+  **Tick arrays are created on demand.** `OpenPosition*` creates a missing tick array with
+  `TickArrayState::get_or_create_tick_array`, paid for by `payer`. Pass the
+  (possibly still-uninitialized, system-owned) tick-array PDA as `tick_array_lower` /
+  `tick_array_upper` and the program allocates it if it is missing. `OpenLimitOrder` does the same
+  for its single `tick_array`. `IncreaseLiquidity*` and swaps use existing arrays.
 </Note>
 
-Most admin-only instructions (`CreateAmmConfig`, `UpdateAmmConfig`, `UpdatePoolStatus`, `CreateOperationAccount`, `UpdateOperationAccount`, `CloseProtocolPosition`) are gated by the program's hardcoded `admin` pubkey. `CreateSupportMintAssociated` / `CloseSupportMintAssociated` accept either the `admin` pubkey **or** a dedicated support-mint owner key; `CollectExcessLamports` accepts either the `admin` pubkey **or** a dedicated collect-lamports wallet. Reward-stream admin instructions (`TransferRewardOwner`, `CollectRemainingRewards`) are gated by the reward funder, not the program admin.
+Most admin-only instructions (`CreateAmmConfig`, `UpdateAmmConfig`, `UpdatePoolStatus`, `CreateOperationAccount`, `UpdateOperationAccount`, `CloseProtocolPosition`) are gated by the program's hardcoded `admin` pubkey. `CreateSupportMintAssociated` / `CloseSupportMintAssociated` accept either the `admin` pubkey **or** a dedicated support-mint owner key; `CollectExcessLamports` accepts either the `admin` pubkey **or** a dedicated collect-lamports wallet. `TransferRewardOwner` is admin-only too. `CollectRemainingRewards` is gated by the stream's own `authority` (its funder). `InitializeReward` accepts the admin, the pool's recorded `owner`, or an operation-account owner. `SetRewardParams` accepts the stream's `authority`, an operation-account owner, or the admin.
 
-V2 suffix means "supports Token-2022 on vaults / NFT, requires bitmap-extension slot". The SDK picks V2 by default for new pools.
+The V2 suffix means "supports Token-2022 vaults (and, for positions, a Token-2022 NFT)". The SDK uses V2 builders by default.
 
 ## `CreatePool`
 
@@ -66,7 +66,7 @@ V2 suffix means "supports Token-2022 on vaults / NFT, requires bitmap-extension 
 
 ```
 sqrt_price_x64: u128           // initial price
-open_time:      u64            // swaps rejected before this time
+open_time:      u64            // must be earlier than now, so it never delays swaps
 ```
 
 **Accounts (abridged)**
@@ -97,8 +97,8 @@ open_time:      u64            // swaps rejected before this time
 **Preconditions**
 
 - `token_mint_0 < token_mint_1` by byte order.
-- `amm_config.disable_create_pool == false`.
-- Mints are not rejected by the Token-2022 extension allow-list.
+- `open_time` is earlier than the current block time (`require_gt!(block_timestamp, open_time)`). Swaps check `block_timestamp > open_time`, so trading opens immediately.
+- Both mints pass the Token-2022 extension allow-list.
 
 **Postconditions**
 
@@ -121,7 +121,7 @@ pub struct CreateCustomizableParams {
 }
 ```
 
-**Accounts** — exactly the 13 declared accounts of `CreatePool`. `dynamic_fee_config` is **not** a declared account.
+**Accounts** — exactly the 13 declared accounts of `CreatePool`. `dynamic_fee_config` goes in `remaining_accounts`:
 
 <Warning>
   When `enable_dynamic_fee = true`, the `DynamicFeeConfig` to snapshot must be supplied as the
@@ -131,7 +131,7 @@ pub struct CreateCustomizableParams {
   `AccountLack`.
 </Warning>
 
-**Preconditions** — same as `CreatePool`. If `enable_dynamic_fee = false`, no `remaining_account` is required and any that are passed are only scanned for support-mint records.
+**Preconditions** — same as `CreatePool`. With `enable_dynamic_fee = false`, `remaining_accounts` carry only support-mint records.
 
 **Postconditions**
 
@@ -139,7 +139,7 @@ pub struct CreateCustomizableParams {
 - If dynamic fee was enabled: `pool_state.dynamic_fee_info` is initialized from the supplied `DynamicFeeConfig` (five calibration parameters copied; state fields zeroed).
 - Otherwise: `pool_state.dynamic_fee_info` is zeroed (= dynamic fee inactive forever for this pool).
 
-`fee_on` and the dynamic-fee enablement bit are set **only** at pool creation. There is no in-place upgrade — pools created via legacy `CreatePool` cannot retroactively gain dynamic fee or single-sided fee. New deployments should default to this instruction.
+`fee_on` and the dynamic-fee enablement bit are fixed at pool creation, so a pool created via `CreatePool` stays `FromInput` without a dynamic fee. New deployments should default to this instruction.
 
 ## `CreateCustomizablePoolV2`
 
@@ -191,7 +191,7 @@ seed_index:          u16                          // must be non-zero; folded in
 - All other post-state matches `CreateCustomizablePool` (fee mode, optional dynamic fee).
 
 <Warning>
-  Because `pool_creator` is unchecked, any payer can write any address into `pool_state.owner`. That address can call `InitializeReward` on the pool, but it is not proof of who created the pool. Integrators should not label or rank V2 pools by their `owner`.
+  Because `pool_creator` is unchecked, any payer can write any address into `pool_state.owner`. That address can call `InitializeReward` on the pool. Label and rank V2 pools by liquidity, not by `owner`.
 </Warning>
 
 ## `OpenPositionV2` / `OpenPositionWithToken22Nft`
@@ -244,7 +244,7 @@ base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
 `OpenPositionWithToken22Nft` is the same list with `metadata_account` (5) and `metadata_program` (19) **removed** — it writes the position's metadata through the Token-2022 metadata extension on the NFT mint instead — giving 20 accounts. Its `position_nft_mint` is a bare `Signer` and `position_nft_account` an `UncheckedAccount`.
 
 <Warning>
-  **`tick_array_bitmap_extension` is not a declared account on either variant.** When the position's
+  **Pass the bitmap extension in `remaining_accounts`.** When the position's
   range falls outside the pool's inline `tick_array_bitmap` (±512 tick arrays), append the
   `TickArrayBitmapExtension` PDA at seeds `["pool_tick_array_bitmap_extension", pool_state]` as
   `remaining_accounts[0]`.
@@ -255,7 +255,7 @@ base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
 **Preconditions**
 
 - `tick_lower < tick_upper`, both multiples of `pool.tick_spacing`, within `[MIN_TICK, MAX_TICK]`.
-- The two tick-array PDAs are passed. They need **not** already exist — `get_or_create_tick_array` allocates a missing one at `payer`'s expense inside this instruction. There is no separate init-tick-array instruction.
+- The two tick-array PDAs are passed. `get_or_create_tick_array` allocates a missing one at `payer`'s expense inside this instruction.
 - User has at least `amount_0_max` and `amount_1_max` in the source ATAs.
 
 **Postconditions**
@@ -263,13 +263,13 @@ base_flag: Option<bool>       // true = fit to amount0; false = fit to amount1
 - `personal_position` exists, `liquidity` set, `fee_growth_inside_last` snapshotted.
 - Tick-array entries at `tick_lower` and `tick_upper` updated (`liquidity_gross += L`, `liquidity_net ± L`, fee-growth snapshots maintained).
 - `pool_state.liquidity += L` if position is in range (`tick_lower ≤ tick_current < tick_upper`).
-- The position NFT mint records `pool_state` as freeze authority. Mint authority is removed after the single NFT is minted. Recording the freeze authority does not change the NFT token account's state.
-- The NFT token account remains unfrozen unless the instruction is `OpenPositionV2` or `OpenPositionWithToken22Nft` **and** either vault mint's freeze authority matches CLMM's restricted-issuer list. Only that matching V2 path freezes the account. `OpenPosition` V1 does not freeze.
+- The position NFT mint records `pool_state` as freeze authority. Mint authority is removed after the single NFT is minted.
+- The NFT token account remains unfrozen unless the instruction is `OpenPositionV2` or `OpenPositionWithToken22Nft` **and** either vault mint's freeze authority matches CLMM's restricted-issuer list. Only that matching V2 path freezes the account; `OpenPosition` V1 skips the check.
 
 **Common errors** — `TickInvalidOrder` (`tick_lower >= tick_upper`), `TickAndSpacingNotMatch` (an endpoint is not a multiple of `tick_spacing`), `InvalidTickIndex` (outside `[MIN_TICK, MAX_TICK]`), `MissingTickArrayBitmapExtensionAccount` (range outside the inline bitmap and the extension was not appended), `NotApproved` (`pool_state.status` blocks opening), `ZeroAmountSpecified`.
 
 <Note>
-  Position freezing does not add declared instruction accounts or arguments. Clients can open these positions with the existing V2 layouts. The behavior is selected on-chain from `vault_0_mint` and `vault_1_mint`.
+  Clients open these positions with the existing V2 layouts. The program selects the freeze behavior on-chain from `vault_0_mint` and `vault_1_mint`.
 </Note>
 
 ## `IncreaseLiquidityV2`
@@ -285,7 +285,7 @@ amount_1_max: u64
 base_flag: Option<bool>
 ```
 
-**Accounts** — 15, and *not* derivable from `OpenPosition`: there is no `rent`, no `system_program`, no `associated_token_program` and no metadata account.
+**Accounts** — 15, in this order:
 
 | # | Name | W | S |
 |---|------|---|---|
@@ -311,7 +311,7 @@ Prepend the `TickArrayBitmapExtension` PDA as `remaining_accounts[0]` when the p
 
 - Transfers `amount_0_actual` / `amount_1_actual` from user → vaults.
 - Increments `personal_position.liquidity` and `pool_state.liquidity` (if in range), and the endpoint-tick `liquidity_gross` / `liquidity_net` accordingly.
-- **Collects fees and rewards owed since last touch** and credits them to `token_fees_owed_{0,1}` / `reward_amount_owed`. Those are paid out only on `DecreaseLiquidity` / `DecreaseLiquidityV2`, not on increase — there is no standalone collect instruction.
+- **Collects fees and rewards owed since last touch** and credits them to `token_fees_owed_{0,1}` / `reward_amount_owed`. `DecreaseLiquidity` / `DecreaseLiquidityV2` pays them out.
 
 ## `DecreaseLiquidityV2`
 
@@ -325,7 +325,7 @@ amount_0_min: u64
 amount_1_min: u64
 ```
 
-**Accounts** — 16, and **not** the same shape or order as `IncreaseLiquidityV2`: `personal_position` and `pool_state` are swapped, the vaults come before the tick arrays, the user-side accounts are named `recipient_token_account_*`, and there is an extra `memo_program`.
+**Accounts** — 16. The order differs from `IncreaseLiquidityV2`: `personal_position` and `pool_state` are swapped, the vaults come before the tick arrays, the user-side accounts are named `recipient_token_account_*`, and there is an extra `memo_program`.
 
 | # | Name | W | S |
 |---|------|---|---|
@@ -349,7 +349,7 @@ amount_1_min: u64
 **Remaining accounts** — three per active reward being collected, in the order `reward_token_vault(W)`, `recipient_token_account(W)`, `reward_vault_mint`. Prepend the `TickArrayBitmapExtension` PDA when the position's range is outside the inline bitmap.
 
 <Note>
-  This is also the **only** way to collect fees and rewards. To collect without changing the
+  This instruction also collects fees and rewards. To collect without changing the
   position, call it with `liquidity = 0`, `amount_0_min = 0`, `amount_1_min = 0`.
 </Note>
 
@@ -379,7 +379,7 @@ Burn the position NFT and close `PersonalPositionState`.
 
 **Remaining accounts**
 
-- Unfrozen NFT: none required; an extra pool account is harmless because the handler does not read it.
+- Unfrozen NFT: none required; an extra pool account is ignored.
 - Frozen NFT: append `personal_position.pool_id` as the first remaining account. The program loads it as `PoolState` and uses its PDA seeds to sign the thaw.
 
 **Preconditions**
@@ -428,27 +428,28 @@ is_base_input: bool
 | 9 | `token_program` |   |   | |
 | 10 | `token_program_2022` |   |   | V2. |
 | 11 | `memo_program` |   |   | V2 (required for some Token-2022 paths). |
-| 12 | `input_vault_mint`, `output_vault_mint` |   |   | V2. |
-| 13 | `tick_array_bitmap_extension` (optional) | W |   | If swap walks into the extension. |
-| 14+ | `tick_array` (remaining) | W |   | Enough arrays to span the walk's expected range. |
+| 12 | `input_vault_mint` |   |   | V2. |
+| 13 | `output_vault_mint` |   |   | V2. |
+| remaining | `tick_array_bitmap_extension` (optional) | W |   | If the swap walks into the extension. |
+| remaining | `tick_array`s | W |   | Enough arrays to span the walk's expected range. |
 
-Callers pass a ranked list of tick arrays covering the expected swap walk; the program uses as many as it needs. The SDK computes this list via `PoolUtils.computeAmountOutFormat` or the API's quote endpoint.
+Callers pass a ranked list of tick arrays covering the expected swap walk; the program uses as many as it needs. It tells the remaining accounts apart by data length, so the bitmap extension can sit anywhere among them; the tick arrays are used in the order they are passed, starting with the one holding the current tick. The SDK computes this list via `PoolUtils.computeAmountOutFormat` or the API's quote endpoint.
 
 **Preconditions**
 
 - `pool_state.status` allows swap.
-- `now >= open_time`.
-- `sqrt_price_limit_x64` is on the correct side of `sqrt_price_x64` for the direction.
+- `now > open_time` (always true; see `CreatePool`).
+- `sqrt_price_limit_x64` is on the correct side of `sqrt_price_x64` for the direction, or `0` for no limit. A swap that reaches the limit stops there and fills partly.
 
-**Common errors** — `TooLittleOutputReceived` (exact-in slippage), `TooMuchInputPaid` (exact-out slippage), `SqrtPriceLimitOverflow`, `NotEnoughTickArrayAccount`, `InvalidFirstTickArrayAccount`, `MissingTickArrayBitmapExtensionAccount`, `LiquidityInsufficient`, `NotApproved` (swap bit set on `pool_state.status`). CLMM has no `ExceededSlippage` variant — that name is CPMM's — and no `TickArrayNotFound`.
+**Common errors** — `TooLittleOutputReceived` (exact-in slippage), `TooMuchInputPaid` (exact-out slippage), `SqrtPriceLimitOverflow`, `NotEnoughTickArrayAccount`, `InvalidFirstTickArrayAccount`, `MissingTickArrayBitmapExtensionAccount`, `LiquidityInsufficient`, `NotApproved` (swap bit set on `pool_state.status`).
 
 **What `SwapV2` does internally that callers should know about** (post-2025 release):
 
 1. **Dynamic fee surcharge** — if `pool.dynamic_fee_info` is non-zero, the program updates the volatility accumulator using the tick distance traversed since the last swap (with the filter/decay rules from [`products/clmm/fees`](/products/clmm/fees)) and adds a `dynamic_fee_component` on top of `AmmConfig.trade_fee_rate`. Total fee is capped at 10% (`MAX_FEE_RATE_NUMERATOR / 1_000_000`).
-2. **Limit-order matching** — when the price walk crosses a tick that holds open limit orders, the program first fills available limit-order liquidity at that tick (FIFO by `order_phase`), then proceeds along the LP liquidity curve. Filled amounts update `tick.unfilled_ratio_x64` and `tick.part_filled_orders_remaining` for later settlement; orders themselves remain unspent until their owner calls `SettleLimitOrder`.
+2. **Limit-order matching** — when the price walk reaches a tick that holds open limit orders, the program fills them at that tick (FIFO by `order_phase`) before crossing it, charging the swapper the pool's fee on that portion too, then continues along the LP curve. Filled amounts update `tick.unfilled_ratio_x64` and `tick.part_filled_orders_remaining` for later settlement; orders themselves remain unspent until their owner calls `SettleLimitOrder`.
 3. **Single-sided fee routing** — when `pool.fee_on = Token0Only` or `Token1Only`, the swap step still computes the same input-output trade; the fee is then routed to the configured side. For directions where the configured fee side is the output, the fee is deducted from the swap output (the user receives `out − fee`); for directions where it is the input, behavior matches `FromInput`. See `is_fee_on_input(zero_for_one)` and `is_fee_on_token0(zero_for_one)` on `PoolState`.
 
-`Swap` (V1) implements the same dynamic fee, single-sided fee routing, and limit-order matching as `SwapV2`; the only feature it lacks is Token-2022 support — both vaults must be classic SPL Token. Pools with any Token-2022 mint must be swapped via `SwapV2`. The aggregator and SDK already prefer V2 for every CLMM leg so callers don't have to branch on mint type.
+`Swap` (V1) implements the same dynamic fee, single-sided fee routing and limit-order matching as `SwapV2`, for pools whose vaults are both classic SPL Token. Swap Token-2022 pools with `SwapV2`; the aggregator and SDK use V2 for every CLMM leg.
 
 ## `OpenLimitOrder`
 
@@ -484,10 +485,9 @@ amount:         u64      // input-token amount
 **Remaining accounts** — `[0]` `tick_array_bitmap_extension`, required only when initializing a tick array whose start index falls outside the pool's inline bitmap. Pass nothing otherwise.
 
 <Warning>
-  There is **no `rent` account**: the struct ends at `system_program`, 13 declared accounts. A stray
-  `rent` in position 14 lands exactly where the optional bitmap extension is read, so the order
-  appears to work until the first time a tick array outside the inline bitmap has to be created —
-  and then fails.
+  **The account list ends at `system_program` (13 accounts).** A stray `rent` in position 14 lands
+  where the optional bitmap extension is read, so the order works until a tick array outside the
+  inline bitmap has to be created, and then fails.
 </Warning>
 
 <Note>
@@ -496,7 +496,7 @@ amount:         u64      // input-token amount
 
 **Preconditions**
 
-- Neither `input_token_account` nor `output_token_account` is frozen (else `NotApproved`).
+- Both `input_token_account` and `output_token_account` are unfrozen (else `NotApproved`).
 - `pool_state.status` allows both the swap (bit 4) and limit-order (bit 5) operations (else `NotApproved`).
 - `tick_index % pool.tick_spacing == 0` and within `[MIN_TICK, MAX_TICK]`.
 - `tick_index` is on the **right side of `pool.tick_current`** for the chosen direction (selling token0 → tick must be above current, and vice versa). Selling at a tick already crossed would be matched immediately and is rejected.
@@ -520,7 +520,7 @@ Add to an existing open order. Only callable by the order's `owner`.
 amount: u64    // additional input-token amount
 ```
 
-**Accounts** — 8, input side only. It drops the nonce account, all three output-side accounts **and** `system_program`.
+**Accounts** — 8, input side only:
 
 | # | Name | W | S |
 |---|------|---|---|
@@ -574,13 +574,13 @@ amount_min: u64    // slippage floor on the input-side withdrawal
 - Recomputes the order's filled amount from the cohort's `unfilled_ratio_x64` since open.
 - Sends filled output to `output_token_account`.
 - Sends `amount` of unfilled input back to `input_token_account`.
-- Updates `limit_order` accordingly. If the new unfilled remainder is zero, the program closes the account and refunds rent to `owner`.
+- Updates `limit_order` accordingly. Close the account with `CloseLimitOrder`.
 
 ## `SettleLimitOrder`
 
 Push filled output tokens to the owner without changing the order's unfilled remainder. Useful when `auto_withdraw` keepers want to drip-pay long-running partial fills.
 
-**Caller** — either the order's `owner`, or the program's `limit_order_admin` (an off-chain operational hot wallet that runs an automated keeper loop). The keeper has no other authority — it cannot move user funds outside of pushing filled output to the order's `owner` ATA.
+**Caller** — either the order's `owner`, or the program's `limit_order_admin` (an off-chain operational hot wallet that runs an automated keeper loop). The keeper's only authority is to push filled output to the order's `owner` ATA.
 
 **Accounts**
 
@@ -600,7 +600,7 @@ Push filled output tokens to the owner without changing the order's unfilled rem
 - Computes the cumulative output owed using `(limit_order.unfilled_ratio_x64, tick.unfilled_ratio_x64)`.
 - Transfers the delta to `output_token_account`.
 - Updates `limit_order.settled_output`.
-- Does **not** close the order; it is still open against any remaining input.
+- The order stays open against any remaining input.
 
 ## `CloseLimitOrder`
 
@@ -610,7 +610,7 @@ Close a fully-consumed order account. Rent is always returned to `limit_order.ow
 
 **Preconditions**
 
-- The order has zero unfilled remainder (either `amount == total_amount` was filled and settled, or the owner previously decreased the order to zero and forgot to close).
+- The order has zero unfilled remainder (either `amount == total_amount` was filled and settled, or the owner decreased it to zero).
 
 **Effect**
 
@@ -624,11 +624,11 @@ Create a reusable parameter set under a u16 index.
 
 ```
 index:                       u16
-filter_period:               u16   // seconds; e.g. 30
-decay_period:                u16   // seconds; e.g. 600. Must be > filter_period
-reduction_factor:            u16   // 1..10_000; e.g. 5_000 = 50% retention per decay window
-dynamic_fee_control:         u32   // 1..100_000; gain on the volatility-to-fee curve
-max_volatility_accumulator:  u32   // ceiling
+filter_period:               u16   // seconds, > 0
+decay_period:                u16   // seconds; must be > filter_period
+reduction_factor:            u16   // 1..9_999 (of 10_000); 5_000 = 50% retention
+dynamic_fee_control:         u32   // 1..99_999 (of 100_000); gain on the volatility-to-fee curve
+max_volatility_accumulator:  u32   // ceiling; × tick_spacing must fit in a u32 when a pool uses it
 ```
 
 **Accounts**
@@ -639,17 +639,17 @@ max_volatility_accumulator:  u32   // ceiling
 | 2 | `dynamic_fee_config` | W |   | PDA, `init` here. |
 | 3 | `system_program` |   |   | |
 
-**Common errors** — `InvalidDynamicFeeConfigParams` if `decay_period <= filter_period` or any 0-valued field is out of bounds.
+**Common errors** — `InvalidDynamicFeeConfigParams` if any field is outside the ranges above.
 
 ## `UpdateDynamicFeeConfig` (admin)
 
-Modify an existing `DynamicFeeConfig`. Pools that already snapshotted the config at creation time are **not** retroactively updated; only newly-created pools that reference this config will pick up the new values.
+Modify an existing `DynamicFeeConfig`. Newly created pools pick up the new values; existing pools keep their snapshot.
 
 **Arguments** — same five calibration fields as `CreateDynamicFeeConfig` (`filter_period`, `decay_period`, `reduction_factor`, `dynamic_fee_control`, `max_volatility_accumulator`); `index` is fixed at creation and not re-passed here.
 
 ## `CollectProtocolFee` / `CollectFundFee`
 
-Sweep accrued protocol/fund fees from the pool's vaults to a recipient, zeroing the corresponding `PoolState.protocol_fees_*` / `fund_fees_*` fields. **This is not CPMM's layout** — CLMM has no `authority` account, and the recipient fields are named `recipient_token_account_{0,1}` rather than `recipient_token_{0,1}_account`.
+Sweep accrued protocol/fund fees from the pool's vaults to a recipient. Each side moves `min(amount_requested, accrued)` and lowers the `PoolState.protocol_fees_*` / `fund_fees_*` counter by that amount; pass `u64::MAX` to take everything. The account list differs from CPMM's:
 
 **Arguments** — `amount_0_requested: u64`, `amount_1_requested: u64`.
 
@@ -668,9 +668,9 @@ Sweep accrued protocol/fund fees from the pool's vaults to a recipient, zeroing 
 | 11 | `token_program_2022` |   |   | |
 
 <Note>
-  **Changed in 2026-09: new configs no longer take their fee owners from the signer.** `create_amm_config` now writes the program's hardcoded `protocol_fee_owner::ID` into `owner` and `fund_fee_owner::ID` into `fund_owner`. Before, it copied the admin signer's key into both. On mainnet these are the same keys already stored on all 21 existing configs. Addresses are in [`reference/program-addresses`](/reference/program-addresses#clmm-fee-owner-wallets).
+  **Changed in 2026-09: new configs store the fixed fee-owner keys.** `create_amm_config` writes the program's hardcoded `protocol_fee_owner::ID` into `owner` and `fund_fee_owner::ID` into `fund_owner`. Before, it copied the admin signer's key into both. Addresses are in [`reference/program-addresses`](/reference/program-addresses#clmm-fee-owner-wallets).
 
-  The accepted signers above are unchanged. The admin can still collect from any config, and **existing `AmmConfig` accounts are not rewritten**. Read `owner` / `fund_owner` off the account instead of assuming either value. `UpdateAmmConfig` params `3` and `4` still rotate them.
+  The admin can collect from any config. Existing `AmmConfig` accounts keep their stored owners, so read `owner` / `fund_owner` from the account. `UpdateAmmConfig` params `3` and `4` rotate them.
 </Note>
 
 ## `CollectExcessLamports`
@@ -691,7 +691,7 @@ Only the excess moves. Token balances, account data, owners, pool state and the 
 | 4 | `token_program_2022` |   |   | Token-2022. Both programs are required; the instruction picks one per source account. |
 | 5.. | `remaining_accounts` | W |   | `M` source accounts, any number, any order. |
 
-**Scope: one pool per call.** CLMM has no program-wide vault authority. Each pool's vaults are owned by its own `PoolState`. Every token-program source must therefore have the `pool_state` in slot 2 as its authority: `token_vault_0`, `token_vault_1`, or one of that pool's reward vaults. If you pass another pool's vault or a user's token account, the token program's owner check fails and the whole instruction reverts. It is not skipped. Position NFT mints cannot be swept, because their mint authority is revoked when the position is opened.
+**Scope: one pool per call.** CLMM has no program-wide vault authority. Each pool's vaults are owned by its own `PoolState`. Every token-program source must therefore have the `pool_state` in slot 2 as its authority: `token_vault_0`, `token_vault_1`, or one of that pool's reward vaults. If you pass another pool's vault or a user's token account, the token program's owner check fails and the whole instruction reverts. Position NFT mints cannot be swept, because their mint authority is revoked when the position is opened.
 
 **How each source account is handled**
 
@@ -702,7 +702,7 @@ The program makes two passes over `remaining_accounts`: every token-program CPI 
 | 1 | SPL Token or Token-2022, non-native token account | CPI `WithdrawExcessLamports` (token-program discriminant `38`), signed by `pool_state`. |
 | 1 | SPL Token or Token-2022, **native** (wSOL) token account | `WithdrawExcessLamports` rejects native accounts. The program CPIs `SyncNative`, measures how much the wrapped `amount` grew, and calls `UnwrapLamports` (discriminant `45`) for exactly that delta. It then requires the wrapped balance to equal its pre-sync value, or fails with `LamportsCalculateError` (`6052`). A SOL-side pool vault keeps its full liquidity. |
 | 2 | `pool_state` (slot 2) | Debited directly down to `rent.minimum_balance(data_len)`. |
-| 2 | The CLMM program: `AmmConfig`, `ObservationState`, `TickArrayBitmapExtension`, `TickArrayState`, `PersonalPositionState`, `LimitOrderState`, and so on | Debited directly down to `rent.minimum_balance(data_len)`. The account does **not** have to belong to the pool in slot 2. |
+| 2 | The CLMM program: `AmmConfig`, `ObservationState`, `TickArrayBitmapExtension`, `TickArrayState`, `PersonalPositionState`, `LimitOrderState`, and so on | Debited directly down to `rent.minimum_balance(data_len)`. The account can belong to any pool. |
 | — | Anything else | **Skipped silently.** No error, no lamports moved. |
 
 <Warning>
@@ -717,7 +717,7 @@ Transaction size is the real limit on how many sources fit in one call. It is th
 - A token-program owner-mismatch error: a token source is not owned by `pool_state`.
 - `InsufficientFunds`: a program-owned account holds less than its own rent minimum.
 
-**No SDK builder.** `@raydium-io/raydium-sdk-v2` does not ship a builder for this admin path. Encode it by hand from the IDL.
+**Admin path.** Encode it by hand from the IDL.
 
 ## `InitializeReward`
 
@@ -743,7 +743,7 @@ The wire encoding is the three fields back to back, so a hand-built instruction 
 | 2 | `funder_token_account` | W |   |
 | 3 | `amm_config` |   |   |
 | 4 | `pool_state` | W |   |
-| 5 | `operation_state` |   |   | CLMM operation-state PDA gating reward creation. |
+| 5 | `operation_state` |   |   | CLMM operation-state PDA; its owners may initialize rewards. |
 | 6 | `reward_token_mint` |   |   |
 | 7 | `reward_token_vault` | W |   | `init` here. |
 | 8 | `reward_token_program` |   |   |
@@ -752,12 +752,13 @@ The wire encoding is the three fields back to back, so a hand-built instruction 
 **Preconditions**
 
 - Less than 3 streams currently active on the pool.
-- Funder deposits `total_emission = emissions_per_second × (end_time − open_time)` worth of reward token into the vault as part of this instruction.
-- Whitelisted reward mint per `operation_state`.
+- The signer is the program admin, the pool's recorded `owner`, or an `operation_state` owner (else `NotApproved`).
+- Funder deposits `total_emission = ceil(emissions_per_second_x64 × (end_time − open_time) / 2^64)`, plus any Token-2022 transfer fee, into the vault as part of this instruction.
+- The reward mint passes the same Token-2022 extension allow-list as pool mints, or has a `SupportMintAssociated` record (else `NotSupportMint`).
 
 ## `SetRewardParams`
 
-Extend, top up, or change emission rate on an existing reward stream. Typically called by a pool creator or the Raydium multisig. Constraints live on-chain: you can usually extend `end_time` or increase emissions, not shrink them retroactively. Check `operation_state`'s owner list.
+Extend, top up, or change emission rate on an existing reward stream. The signer must be the stream's `authority`, an `operation_state` owner, or the program admin; `open_time` must be in the future. A stream authority goes through stricter rules than the admin and operation owners: it can extend or raise emissions within the minimum and maximum reward periods, not shrink them retroactively.
 
 ## `UpdateRewardInfos`
 
@@ -765,29 +766,24 @@ Pure bookkeeping — settles `reward_growth_global_x64` to the current time by m
 
 ## Collecting rewards
 
-<Warning>
-  **There is no standalone collect-reward instruction.** The program exposes no `CollectReward`
-  entrypoint, and the published IDL has none either.
-</Warning>
-
 Rewards owed to a position are paid out by `DecreaseLiquidity` / `DecreaseLiquidityV2`. To collect
 without changing the position, call it with `liquidity = 0`, `amount_0_min = 0`, `amount_1_min = 0`.
 The reward vaults and recipient accounts go in `remaining_accounts` in groups of three per active
 reward, in the order `reward_token_vault(W)`, `recipient_token_account(W)`, `reward_vault_mint`.
 
-`CollectRemainingRewards` is a different thing: it lets the reward *funder*, after a stream's
-`end_time`, sweep tokens that were never allocated to any position.
+`CollectRemainingRewards` lets the reward *funder*, after a stream's `end_time`, sweep tokens that
+were never allocated to any position.
 
 ## State-change matrix
 
 | Instruction | `pool.liquidity` | `pool.fee_growth_global` | `pool.reward_growth_global` | `personal_position.liquidity` | Tick array |
 |-------------|------------------|---------------------------|------------------------------|--------------------------------|------------|
 | `CreatePool` | 0 | 0 | — | — | — |
-| `OpenPosition` | + if in range | — | — | new | add liquidity_gross/net |
+| `OpenPosition` | + if in range | — | + (settled to now) | new | add liquidity_gross/net |
 | `IncreaseLiquidity` | + if in range | settle owed | settle owed | + | adjust |
 | `DecreaseLiquidity` | − if in range | settle owed | settle owed | − | adjust |
 | `ClosePosition` | — | — | — | destroyed | — |
-| `SwapV2` | ± on crossings | + | — | — | cross & flip outside; match limit-order cohorts |
+| `SwapV2` | ± on crossings | + | + (settled to now) | — | cross & flip outside; match limit-order cohorts |
 | `OpenLimitOrder` | — | — | — | — | `orders_amount += amount` on the target tick |
 | `IncreaseLimitOrder` | — | — | — | — | `orders_amount += amount` |
 | `DecreaseLimitOrder` | — | — | — | — | `orders_amount -=`, may close cohort |
