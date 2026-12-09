@@ -21,7 +21,7 @@ description: "LaunchLab がサポートするカーブ公式、クローズド�
 | `base_supply_max` | カーブがミントできる最大ベーストークン総量。 |
 | `base_supply_graduation` | 卒業に到達するために売却する必要があるベーストークン。通常は `0.8 × base_supply_max`。残りの 20% は卒業後プールの初期 LP になります。 |
 | `quote_reserve_target` | 卒業をトリガーするクォート量。`Initialize` でカーブパラメータ + `base_supply_graduation` から導出されます。 |
-| `virtual_base` / `virtual_quote` | constant-product カーブの仮想リザーブシード。 |
+| `virtual_base` / `virtual_quote` | constant-product カーブの仮想リザーブシード、fixed-price カーブの価格比率、linear-price カーブの Q128 スロープの 2 つの半分。 |
 | `migrate_type` | 新規初期化では `CPSWAP` である必要があります。保存された AMM v4 値はレガシー状態のみです。[`instructions`](/ja/products/launchlab/instructions) を参照してください。 |
 | `fees.buy_numerator / buy_denominator` | 買い側フィー。例：`100 / 10_000 = 1.00%`。 |
 | `fees.sell_numerator / sell_denominator` | 売り側フィー。買い側と同じことが多いです。 |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (すべての s で定数)
 
 チームがすべての参加者に対して買いのタイミングに関わらず統一価格を望むフェアローンチに有用です。`base_supply_graduation` が売却されたときに卒業がトリガーされます（線形コスト関係により `quote_reserve_target` の導出は簡単です）。
 
-## Linear-price カーブ（`curve_type = 2`）
+## Linear-price カーブ
 
-価格は `base_sold` に対して線形に増加します：
+`curve_type = 2`。価格は `base_sold` に対して線形に増加します：
 
 ```
-price(s) = a · s     (a = スロープ、virtual_base / virtual_quote から導出)
+price(s) = a · s     (a = スロープ)
 ```
 
 統合コスト：
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 `base_sold` に対して二次関数です。早期の買い手はほぼゼロを支払い、後期の買い手は大幅に多く支払い、限界価格は常に固定スロープで上昇します。オンチェーン実装は `curve/linear_price.rs` にあります。
+
+### スロープの保存
+
+2026-12-07 のアップグレード以降、スロープは Q128.128 の固定小数点数です。`PoolState` の 2 つのパラメータフィールドに分割して保存されます：
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // 下位 64 ビットは virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+アップグレード以前は、スロープは `virtual_base` 単体に Q64 の数値として保存され、`virtual_quote` は未使用でした。現実的な供給量（`S` は 1e14〜1e16 程度）では、そのスロープは 1 桁の整数以下になり、丸めによって調達額の大部分が失われました。10 億トークン・30 SOL のローンチは売り切れ時点で約 24 SOL にしか到達せず、100 億トークンのローンチではスロープが 0 に丸められて作成自体ができませんでした。128 ビットの小数部があれば、調達額全体の丸め誤差は 1 クォート単位未満になり、売り切れたプールはちょうど `F` を集めます。
+
+<Note>
+  **インデクサー：** リニア価格プールでは両方のフィールドを読み、上記のように組み合わせてください。`virtual_base` だけを Q64 スロープとして読むと、価格は約 2^64 倍低くなります。この変更の時点で、メインネットにはリニア価格プールが存在しませんでした。
+</Note>
+
+### 整数の数式
+
+すべての金額は `u64` です。中間積には 256 ビット演算を使用し、すべての丸めはプールに有利になるように行います：
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // 最初の x ベースに対して支払うクォート総額
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // 逆算
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // 0 より大きい必要あり
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+各トレードは丸めた累積値 2 つの差額を支払うため、トレードごとの切り上げは相殺（テレスコープ）されます。購入を複数のトレードに分割しても、合計コストは 1 回のトレードと同じです。`SellExactOut` は、ゼロベースでクォートを解放する要求を拒否します。このチェックがないと、以前の買いが残した丸めの余剰を無償で引き出せてしまいます。
+
+### フラットなテール
+
+`quote(x)` は切り上げられるため、累積コストは `x = S` よりわずかに手前で `F` に達します。最後の `tail ≈ S / (2F)` ベース単位はクォートを追加しません。たとえば、10 億供給で 1 SOL を調達するローンチのテールは 333,333 ベース単位です。テール内での買いは 0 クォートのコストになり、すべての買いは少なくとも 1 クォート単位を支払う必要があるため、そこでの部分約定は拒否されます。**残りのベース全体**を取得する買いは、代わりに 1 クォート単位を請求され、調達が完了します。この 1 単位は、マイグレーション価格でのテール全体の切り上げられた公正価値です。[カーブの終端](/ja/products/launchlab/instructions#end-of-the-curve)を参照してください。
+
+マイグレーション価格 `(F − migrate_fee) / (supply − total_locked − S)` は、5,000 クォート単位以上の調達額であれば、カーブの終端価格 `a · S` と 1 bps 以内で一致します。
 
 ## カーブ形状の比較
 

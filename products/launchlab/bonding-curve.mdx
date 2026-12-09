@@ -15,7 +15,7 @@ description: "The curve formulas LaunchLab supports, closed-form buy and sell co
 | `base_supply_max` | Total base tokens the curve can ever mint. |
 | `base_supply_graduation` | Base tokens that must be sold to reach graduation. Usually `0.8 × base_supply_max`; the remaining 20% becomes the post-graduation pool's initial LP. |
 | `quote_reserve_target` | Quote amount that triggers graduation. Derived at `Initialize` from the curve params + `base_supply_graduation`. |
-| `virtual_base` / `virtual_quote` | Virtual-reserve seeds for the constant-product curve. |
+| `virtual_base` / `virtual_quote` | Virtual-reserve seeds for the constant-product curve, the price ratio for the fixed-price curve, and the two halves of the Q128 slope for the linear-price curve. |
 | `migrate_type` | Must be `CPSWAP` for new initialization. A stored AMM v4 value is legacy state only. See [`instructions`](/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Buy-side fee, e.g. `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Sell-side fee. Often same as buy. |
@@ -55,12 +55,12 @@ price(s) = virtual_quote / virtual_base    (constant for all s)
 
 Useful for fair launches where the team wants uniform pricing for all participants regardless of when they buy. Graduation triggers when `base_supply_graduation` has been sold (the linear-cost relationship makes `quote_reserve_target` straightforward to derive).
 
-## Linear-price curve (`curve_type = 2`)
+## Linear-price curve
 
-Price increases linearly with `base_sold`:
+`curve_type = 2`. Price increases linearly with `base_sold`:
 
 ```
-price(s) = a · s     (a = slope, derived from virtual_base / virtual_quote)
+price(s) = a · s     (a = slope)
 ```
 
 Integrated cost:
@@ -70,6 +70,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 Quadratic in `base_sold` — early buyers pay close to zero, late buyers pay substantially more, with the marginal price always rising at a fixed slope. The on-chain implementation lives in `curve/linear_price.rs`.
+
+### Slope storage
+
+Since the 2026-12-07 upgrade the slope is a Q128.128 fixed-point number. It is split across the two `PoolState` parameter fields:
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Before the upgrade the slope was stored as a Q64 number in `virtual_base` alone, with `virtual_quote` unused. With realistic supplies (`S` around 1e14–1e16) that slope was a single-digit integer or less, and rounding it lost a large share of the raise. A 1B-token, 30-SOL launch reached only about 24 SOL at sell-out, and a 10B-token launch rounded the slope to 0 and could not be created at all. With 128 fractional bits the rounding error of the whole raise is below one quote unit, so a sold-out pool collects exactly `F`.
+
+<Note>
+  **Indexers:** for a linear-price pool, read both fields and combine them as above. Reading `virtual_base` alone as a Q64 slope gives a price about 2^64 times too low. Mainnet had no linear-price pools at the time of the change.
+</Note>
+
+### Integer formulas
+
+All amounts are `u64`. Intermediate products use 256-bit arithmetic, and every rounding favours the pool:
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Because each trade pays the difference of two rounded cumulative values, the per-trade round-ups telescope. Splitting a purchase into several trades costs the same total as one trade. `SellExactOut` rejects a request that would release quote for zero base. Without that check, the rounding surplus left by earlier buys could be withdrawn for free.
+
+### The flat tail
+
+`quote(x)` rounds up, so the cumulative cost reaches `F` slightly before `x = S`. The last `tail ≈ S / (2F)` base units add no quote. For example, a 1B-supply launch raising 1 SOL has a tail of 333,333 base units. A buy inside the tail would cost 0 quote, and every buy must pay at least 1 quote unit, so a partial fill there is rejected. A buy that takes the **whole** remaining base is charged one quote unit instead and completes the raise. One unit is the rounded-up fair value of the whole tail at the migration price. See [End of the curve](/products/launchlab/instructions#end-of-the-curve).
+
+The migration price `(F − migrate_fee) / (supply − total_locked − S)` matches the curve's end price `a · S` to within 1 bps for raises of 5,000 quote units or more.
 
 ## Curve-shape comparison
 

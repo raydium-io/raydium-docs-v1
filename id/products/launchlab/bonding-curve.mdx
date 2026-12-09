@@ -21,7 +21,7 @@ description: "Formula kurva yang didukung LaunchLab, biaya beli dan jual bentuk 
 | `base_supply_max` | Total token base yang dapat dimint kurva. |
 | `base_supply_graduation` | Token base yang harus dijual untuk mencapai kelulusan. Biasanya `0.8 × base_supply_max`; sisa 20% menjadi LP awal pool pasca-kelulusan. |
 | `quote_reserve_target` | Jumlah quote yang memicu kelulusan. Diturunkan saat `Initialize` dari parameter kurva + `base_supply_graduation`. |
-| `virtual_base` / `virtual_quote` | Seed virtual-reserve untuk kurva constant-product. |
+| `virtual_base` / `virtual_quote` | Seed virtual-reserve untuk kurva constant-product, rasio harga untuk kurva fixed-price, dan dua bagian dari slope Q128 untuk kurva linear-price. |
 | `migrate_type` | Harus `CPSWAP` untuk inisialisasi baru. Nilai AMM v4 yang disimpan adalah state legacy saja. Lihat [`instructions`](/id/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Biaya sisi beli, misalnya `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Biaya sisi jual. Sering sama dengan beli. |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (konstan untuk semua s)
 
 Berguna untuk peluncuran adil di mana tim menginginkan harga seragam untuk semua peserta terlepas dari kapan mereka membeli. Kelulusan dipicu ketika `base_supply_graduation` telah terjual (hubungan biaya linear membuat `quote_reserve_target` mudah diturunkan).
 
-## Kurva linear-price (`curve_type = 2`)
+## Kurva linear-price
 
-Harga meningkat secara linear dengan `base_sold`:
+`curve_type = 2`. Harga meningkat secara linear dengan `base_sold`:
 
 ```
-price(s) = a · s     (a = slope, diturunkan dari virtual_base / virtual_quote)
+price(s) = a · s     (a = slope)
 ```
 
 Biaya terintegrasi:
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 Kuadratik dalam `base_sold` — pembeli awal membayar mendekati nol, pembeli akhir membayar jauh lebih banyak, dengan harga marginal selalu naik pada slope tetap. Implementasi on-chain berada di `curve/linear_price.rs`.
+
+### Penyimpanan slope
+
+Sejak upgrade 2026-12-07 slope adalah bilangan fixed-point Q128.128. Ini dibagi di dua field parameter `PoolState`:
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Sebelum upgrade slope disimpan sebagai bilangan Q64 hanya di `virtual_base`, dengan `virtual_quote` tidak digunakan. Dengan pasokan yang realistis (`S` sekitar 1e14–1e16) slope itu berupa bilangan bulat satu digit atau kurang, dan pembulatannya kehilangan sebagian besar hasil penggalangan. Peluncuran 1B token dengan target 30 SOL hanya mencapai sekitar 24 SOL saat terjual habis, dan peluncuran 10B token membulatkan slope menjadi 0 dan tidak dapat dibuat sama sekali. Dengan 128 bit pecahan, error pembulatan seluruh penggalangan berada di bawah satu unit quote, sehingga pool yang terjual habis mengumpulkan tepat `F`.
+
+<Note>
+  **Indexer:** untuk pool linear-price, baca kedua field dan gabungkan seperti di atas. Membaca `virtual_base` saja sebagai slope Q64 memberikan harga sekitar 2^64 kali terlalu rendah. Mainnet tidak memiliki pool linear-price pada saat perubahan.
+</Note>
+
+### Formula bilangan bulat
+
+Semua jumlah adalah `u64`. Produk perantara menggunakan aritmetika 256-bit, dan setiap pembulatan menguntungkan pool:
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Karena setiap perdagangan membayar selisih dua nilai kumulatif yang dibulatkan, pembulatan ke atas per perdagangan saling meniadakan. Memecah pembelian menjadi beberapa perdagangan memakan biaya total yang sama dengan satu perdagangan. `SellExactOut` menolak permintaan yang akan melepaskan quote untuk base nol. Tanpa pemeriksaan itu, surplus pembulatan yang tersisa dari pembelian sebelumnya dapat ditarik secara gratis.
+
+### Ekor datar
+
+`quote(x)` membulatkan ke atas, jadi biaya kumulatif mencapai `F` sedikit sebelum `x = S`. `tail ≈ S / (2F)` unit base terakhir tidak menambah quote. Sebagai contoh, peluncuran 1B pasokan yang menggalang 1 SOL memiliki ekor 333.333 unit base. Pembelian di dalam ekor akan berbiaya 0 quote, dan setiap pembelian harus membayar setidaknya 1 unit quote, jadi pengisian sebagian di sana ditolak. Pembelian yang mengambil **seluruh** sisa base justru dikenakan satu unit quote dan menyelesaikan penggalangan. Satu unit adalah nilai wajar yang dibulatkan ke atas dari seluruh ekor pada harga migrasi. Lihat [Akhir kurva](/id/products/launchlab/instructions#end-of-the-curve).
+
+Harga migrasi `(F − migrate_fee) / (supply − total_locked − S)` cocok dengan harga akhir kurva `a · S` dalam toleransi 1 bps untuk penggalangan 5.000 unit quote atau lebih.
 
 ## Perbandingan bentuk kurva
 

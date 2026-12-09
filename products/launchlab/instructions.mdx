@@ -7,6 +7,8 @@ description: "Initialize, Buy, Sell, Graduate, CollectFees, SetParams — argume
   LaunchLab exposes a tight instruction set: six user-facing calls plus a handful of admin primitives. The SDK wraps all of them; this page documents the raw surface for aggregators, monitoring tools, and programs that need CPI.
 
   The 2026-09 program upgrade rebuilt LaunchLab on Anchor 1.0.2 / Solana 3.1.10 and cleared out three transition mechanisms: the deprecated `Initialize` now always fails, `MigrateToAmm` lost its three arguments and every OpenBook account, and the `get_upgrade_timestamp` gate that made several checks conditional on the clock is gone. It also adds one admin instruction, `CollectExcessLamports`. See the [2026-09-09 changelog entry](/reference/changelog/2026-09-09-launchlab-anchor-1-and-excess-lamports).
+
+  The 2026-12-07 upgrade moves the creator and platform fee vaults to new, prefixed PDA addresses in three steps, adds a temporary admin `MigrateFeeVault`, and fixes the precision of the linear-price curve. Trade and claim instructions keep their accounts and arguments. See the [2026-12-07 changelog entry](/reference/changelog/2026-12-07-launchlab-fee-vault-migration).
 </Info>
 
 ## Instruction inventory
@@ -32,6 +34,7 @@ description: "Initialize, Buy, Sell, Graduate, CollectFees, SetParams — argume
 | Platform fees | `ClaimPlatformFee` / `ClaimPlatformFeeFromVault` | Platform admin |
 | Platform access | `CreatePlatformAllowConfig` / `ClosePlatformAllowConfig` | Platform admin — maintain the `GlobalConfig` allowlist used when that platform enables restriction |
 | Rent | `CollectExcessLamports` | Program admin or the dedicated collect-lamports wallet — sweep lamports above the rent-exempt minimum from LaunchLab-controlled vaults and PDAs. Added 2026-09. |
+| Fee-vault migration | `MigrateFeeVault` | Program admin or the dedicated fee-vault migration wallet — move a legacy creator or platform fee vault to its current address. **Temporary:** added 2026-12-07, removed once the migration completes. |
 
 The "ExactIn/ExactOut" split mirrors CPMM's `SwapBaseInput` / `SwapBaseOutput` — on-chain they are separate instruction discriminators with slightly different rounding.
 
@@ -176,8 +179,10 @@ share_fee_rate:      u64   // referral fee on a 1_000_000 denominator; must be
 
 1. `share_fee_receiver` — **only** when `share_fee_rate > 0`.
 2. `system_program` — always; checked `== System::id()`, else `InvalidInput`.
-3. `platform_fee_vault` — PDA `[platform_config, quote_token_mint]`; created on first use.
-4. `creator_fee_vault` — PDA `[creator, quote_token_mint]`; created on first use.
+3. `platform_fee_vault` — PDA `[b"platform_fee_vault_seed", platform_config, quote_token_mint]`; created on first use.
+4. `creator_fee_vault` — PDA `[b"creator_fee_vault_seed", creator, quote_token_mint]`; created on first use.
+
+Until the 2026-12-21 upgrade, each vault slot also accepts the legacy address without the prefix. See [Fee-vault addresses](#fee-vault-addresses).
 
 Running short returns `NotEnoughRemainingAccounts` (`6018`). There is no `associated_token_program`
 slot, and `system_program` is a *remaining* account rather than a declared one.
@@ -254,12 +259,52 @@ All four trade instructions take their fee plumbing through `remaining_accounts`
 |---|---|---|
 | 0 | `share_fee_receiver` | Only when `share_fee_rate > 0`. Shifts every index below by one when present. |
 | next | `system_program` | Always. Funds fee-vault creation. |
-| next | `platform_fee_vault` | Always. PDA at seeds `[platform_config, quote_token_mint]`, created on first use. |
-| next | `creator_fee_vault` | Always. PDA at seeds `[creator, quote_token_mint]`, created on first use. |
+| next | `platform_fee_vault` | Always. PDA at seeds `[b"platform_fee_vault_seed", platform_config, quote_token_mint]`, created on first use. |
+| next | `creator_fee_vault` | Always. PDA at seeds `[b"creator_fee_vault_seed", creator, quote_token_mint]`, created on first use. |
 
 <Note>
   **Changed in 2026-09: the last three are now unconditional, and `system_program` is validated.** Before this release the program only read them when `unix_timestamp >= get_upgrade_timestamp()`, and skipped the platform/creator fee split entirely before that moment. The timestamp is long past, so behaviour on mainnet is unchanged in practice — but the branch is gone from the code, and a builder that still omits the three accounts now always fails with `NotEnoughRemainingAccounts` (`6018`) instead of only after the cut-over. The `system_program` slot is additionally checked against `System::id()` and returns `InvalidInput` (`6002`) if it holds anything else, where previously any account was accepted in that position.
 </Note>
+
+### Fee-vault addresses
+
+The creator and platform fee vaults moved to prefixed seeds in the 2026-12-07 upgrade. The old seeds were the same shape for both kinds, `[owner, quote_mint]`, so a creator vault and a platform vault could resolve to the same address. A string prefix per kind keeps them apart:
+
+| Vault | Current seeds | Legacy seeds |
+|---|---|---|
+| Creator fee vault | `[b"creator_fee_vault_seed", creator, quote_mint]` | `[creator, quote_mint]` |
+| Platform fee vault | `[b"platform_fee_vault_seed", platform_config, quote_mint]` | `[platform_config, quote_mint]` |
+
+The vault authorities did not change. Creator vaults are still owned by `[b"creator_fee_vault_auth_seed"]` and platform vaults by `[b"platform_fee_vault_auth_seed"]`.
+
+The switch happens in three program upgrades. See the [changelog rollout](/reference/changelog/2026-12-07-launchlab-fee-vault-migration#rollout) for the times.
+
+| Phase | Trades (`remaining_accounts`) | `ClaimCreatorFee` / `ClaimPlatformFeeFromVault` |
+|---|---|---|
+| Before 2026-12-07 | Legacy address only | Legacy address only |
+| 2026-12-07 → 2026-12-21 | Current **or** legacy address. Whichever you pass is created on first use. | Current **or** legacy address |
+| From 2026-12-21 | Current address only. The admin moves every legacy balance to the current address with [`MigrateFeeVault`](#migratefeevault). | Current address only |
+
+`@raydium-io/raydium-sdk-v2@0.2.88-alpha` and later derive the current address in every builder. During the transition their claim helpers also sweep a legacy vault that still holds a balance. Upgrade the package; no code change is needed. A hand-built transaction must pass the current address before 2026-12-21.
+
+### End of the curve
+
+Two cases make the last base units of a launch behave differently from a normal fill. Both exist so that a pool can always finish its raise and reach `Migrate`.
+
+**Linear curve: one-unit sweep.** On the linear-price curve the cumulative quote rounds up and is flat over the last few base units (about `total_base_sell / (2 · total_quote_fund_raising)` units), so buying only those units would cost 0 quote. Every buy requires at least 1 quote unit, so a fill inside that tail is rejected. The one exception is a fill that takes the **whole** remaining base. `BuyExactOut` for the full remainder, or a `BuyExactIn` large enough to be capped to it, is charged one quote unit (plus the normal trade fee) and completes the raise. The math is on [`bonding-curve`](/products/launchlab/bonding-curve#linear-price-curve).
+
+**Token-2022 base mint: dust finalization.** When the base mint charges a transfer fee, a remainder whose fee equals the remainder itself can never be delivered, and every later buy would revert. After a successful `BuyExactIn` or `BuyExactOut`, the program checks for exactly that state. If the remaining base would be entirely consumed by its transfer fee, the program moves the pool to `Migrate` without a trade, sets the vesting `start_time` as a normal graduation would, and emits:
+
+```rust
+#[event]
+pub struct DustFinalizedEvent {
+    pub pool_state:     Pubkey,
+    pub remaining_base: u64,   // total_base_sell − real_base
+    pub transfer_fee:   u64,   // equals remaining_base
+}
+```
+
+The dust stays in `base_vault` and is migrated with the unsold base. No reserve, fee counter or balance changes. Indexers that track graduation only from `TradeEvent.pool_status` should also listen for this event.
 
 ## `MigrateToAmm` / `MigrateToCpswap`
 
@@ -426,7 +471,7 @@ Per-creator sweep of accrued creator fees across **every launch the creator owns
 |---|------|---|---|-------|
 | 1 | `creator` | W | S | The pool creator. |
 | 2 | `fee_vault_authority` |   |   | PDA `[b"creator_fee_vault_auth_seed"]`. |
-| 3 | `creator_fee_vault` | W |   | PDA at seeds `[creator, quote_mint]`; the aggregated creator vault. |
+| 3 | `creator_fee_vault` | W |   | The aggregated creator vault, PDA at seeds `[b"creator_fee_vault_seed", creator, quote_mint]`. Until 2026-12-21 the legacy `[creator, quote_mint]` vault is also accepted. Any other address fails with `InvalidInput` (`6002`). |
 | 4 | `recipient_token_account` | W |   | `init_if_needed`; ATA of `creator` on `quote_mint`. |
 | 5 | `quote_mint` |   |   | |
 | 6 | `token_program` |   |   | |
@@ -434,6 +479,10 @@ Per-creator sweep of accrued creator fees across **every launch the creator owns
 | 8 | `associated_token_program` |   |   | |
 
 **Effect** — transfer the entire balance of `creator_fee_vault` to `recipient_token_account`. Reverts with a require-greater-than-zero check if the vault is empty.
+
+<Note>
+  Since 2026-12-07 the vault's address is checked in the instruction body rather than by an Anchor `seeds` constraint, because two addresses are valid during the transition. As a result the IDL no longer carries a `pda` hint for `creator_fee_vault`, and Anchor's account resolution cannot fill it in. Pass it explicitly. The account list and order are unchanged.
+</Note>
 
 ## `ClaimPlatformFee`
 
@@ -471,7 +520,7 @@ Per-platform aggregated sweep. Drains the platform's per-quote-mint fee vault th
 | 1 | `platform_fee_wallet` | W | S | Must equal `platform_config.platform_fee_wallet`. |
 | 2 | `fee_vault_authority` |   |   | PDA `[b"platform_fee_vault_auth_seed"]`. |
 | 3 | `platform_config` |   |   | |
-| 4 | `platform_fee_vault` | W |   | PDA at seeds `[platform_config, quote_mint]`. |
+| 4 | `platform_fee_vault` | W |   | PDA at seeds `[b"platform_fee_vault_seed", platform_config, quote_mint]`. Until 2026-12-21 the legacy `[platform_config, quote_mint]` vault is also accepted. Any other address fails with `InvalidInput` (`6002`), and the vault's mint must equal `quote_mint`. |
 | 5 | `recipient_token_account` | W |   | `init_if_needed`; ATA of `platform_fee_wallet`. |
 | 6 | `quote_mint` |   |   | |
 | 7 | `token_program` |   |   | |
@@ -479,6 +528,10 @@ Per-platform aggregated sweep. Drains the platform's per-quote-mint fee vault th
 | 9 | `associated_token_program` |   |   | |
 
 **Effect** — transfer the full balance of `platform_fee_vault` to `recipient_token_account`. Reverts if the vault is empty.
+
+<Note>
+  As with `ClaimCreatorFee`, the vault address is checked in the instruction body since 2026-12-07, so the IDL has no `pda` hint for `platform_fee_vault`. Pass it explicitly. The account list and order are unchanged.
+</Note>
 
 ## `CollectExcessLamports`
 
@@ -531,6 +584,40 @@ A key matching none of the three fails the whole instruction with `InvalidOwner`
 
 **No SDK builder.** `@raydium-io/raydium-sdk-v2` does not ship a builder for this instruction, and neither does the `raydium-sdk-V2-demo` repo — it is an admin path. Encode it by hand, the way the wallet-side sweep in [`solana-fundamentals/rent-and-reclaimable-rent`](/solana-fundamentals/rent-and-reclaimable-rent#building-the-instruction) does for the token-program instruction.
 
+## `MigrateFeeVault`
+
+<Warning>
+  **Temporary instruction.** Added in the 2026-12-07 upgrade to carry out the [fee-vault address change](#fee-vault-addresses). It is removed by a program upgrade as soon as every legacy vault has been migrated. Do not build anything that depends on it.
+</Warning>
+
+Admin move of one legacy fee vault to its current address. It works for both kinds of vault. The kind is taken from the `fee_vault_authority` you pass. Creators and platforms do not call it, and they do not need to do anything for it to run.
+
+**Arguments** — none.
+
+**Accounts**
+
+| # | Name | W | S | Notes |
+|---|------|---|---|-------|
+| 1 | `admin` | W | S | The LaunchLab program admin or the dedicated fee-vault migration wallet — see [`reference/program-addresses`](/reference/program-addresses#launchlab-fee-vault-migration-wallet). Pays rent for the new vault and receives the legacy vault's rent. Any other signer fails with `InvalidOwner` (`6001`). |
+| 2 | `fee_owner` |   |   | The `creator` (creator vault) or the `platform_config` (platform vault) the vault belongs to. |
+| 3 | `fee_vault_authority` |   |   | `[b"creator_fee_vault_auth_seed"]` or `[b"platform_fee_vault_auth_seed"]`. Selects the vault kind. Anything else fails with `InvalidOwner` (`6001`). |
+| 4 | `old_fee_vault` | W |   | The legacy vault `[fee_owner, quote_mint]`. Its token owner must be `fee_vault_authority` (else `InvalidOwner`), its mint `quote_mint`, and its address the legacy PDA (else `InvalidInput`, `6002`). |
+| 5 | `new_fee_vault` | W |   | The current vault `[b"creator_fee_vault_seed" or b"platform_fee_vault_seed", fee_owner, quote_mint]`. Created with `admin` as payer if it does not exist. Otherwise it must already be a token account of `quote_mint` owned by `fee_vault_authority`. |
+| 6 | `quote_mint` | W |   | Writable so that withheld Token-2022 fees on the legacy vault can be harvested to the mint. |
+| 7 | `token_program` |   |   | The program that owns `quote_mint` — SPL Token or Token-2022. |
+| 8 | `system_program` |   |   | |
+
+**Effect**
+
+1. Create `new_fee_vault` if needed.
+2. Transfer the legacy vault's entire balance to `new_fee_vault` with `TransferChecked`, signed by `fee_vault_authority`.
+3. If the legacy vault holds withheld Token-2022 transfer fees, harvest them to the mint. The mint's withdraw-withheld authority can collect them from there.
+4. Close the legacy vault. Its rent goes to `admin`.
+
+The fee owner's claimable balance moves to the current address unchanged, with one exception. If the quote mint charges a Token-2022 transfer fee, the transfer in step 2 pays that fee like any other transfer, so the new vault receives the balance minus the fee. Claiming your fees before the migration avoids this.
+
+**No SDK builder.** The SDK does not ship a builder for this instruction. It is admin-only and temporary.
+
 
 ## Vesting and platform-config instructions
 
@@ -549,10 +636,12 @@ These are documented on dedicated pages because each has its own state model:
 | `BuyExactIn(q_in)` | Funding | +∆ | +∆q_after_fee | `quote_protocol_fee += ∆`, `platform_fee += ∆` | — |
 | `SellExactIn(b_in)` | Funding | −∆ | −∆q_before_fee | (same) | — |
 | Threshold reached | → Migrate | — | — | — | — |
+| Token-2022 base dust finalized (after a buy) | → Migrate | — | — | — | — (emits `DustFinalizedEvent`) |
 | `MigrateToCpswap` / legacy `MigrateToAmm` | → Migrated | (frozen) | (frozen) | `migrate_fee` set | created; CPMM LP split into platform lock and burn |
 | `CollectExcessLamports` | — | — | — | — | — |
 | `CollectFee` / `CollectMigrateFee` | any | — | — | counter zeroed | — |
 | `ClaimCreatorFee` / `ClaimPlatformFee*` | any | — | — | drains vault | — |
+| `MigrateFeeVault` (temporary) | any | — | — | — | moves a legacy fee vault to its current address |
 | `CreateVestingAccount` | Funding | — | — | — | bumps `allocated_share_amount` |
 | `ClaimVestedToken` | Migrated | — | — | — | drains `base_vault` |
 

@@ -21,7 +21,7 @@ description: "LaunchLab 支持的曲线公式、闭式买卖成本、毕业阈�
 | `base_supply_max` | 曲线能够铸造的总基础代币数。 |
 | `base_supply_graduation` | 必须售出的基础代币数以达到毕业。通常为 `0.8 × base_supply_max`；剩余 20% 成为毕业后流动性池的初始 LP。 |
 | `quote_reserve_target` | 触发毕业的报价金额。在 `Initialize` 时从曲线参数 + `base_supply_graduation` 推导。 |
-| `virtual_base` / `virtual_quote` | constant-product 曲线的虚拟储备种子。 |
+| `virtual_base` / `virtual_quote` | constant-product 曲线的虚拟储备种子、固定价格曲线的价格比率，以及线性价格曲线 Q128 斜率的两半。 |
 | `migrate_type` | 新初始化时必须为 `CPSWAP`。存储的 AMM v4 值仅为遗留状态。参见 [`instructions`](/zh/products/launchlab/instructions)。 |
 | `fees.buy_numerator / buy_denominator` | 买方费用，例如 `100 / 10_000 = 1.00%`。 |
 | `fees.sell_numerator / sell_denominator` | 卖方费用。通常与买方相同。 |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (对所有 s 恒定)
 
 适用于团队希望为所有参与者提供统一定价的公平启动，无论他们何时购买。当 `base_supply_graduation` 已售出时毕业触发（线性成本关系使 `quote_reserve_target` 易于推导）。
 
-## Linear-price 曲线（`curve_type = 2`）
+## Linear-price 曲线
 
-价格随 `base_sold` 线性增加：
+`curve_type = 2`。价格随 `base_sold` 线性增加：
 
 ```
-price(s) = a · s     (a = 斜率，从 virtual_base / virtual_quote 推导)
+price(s) = a · s     (a = 斜率)
 ```
 
 集成成本：
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 关于 `base_sold` 是二次的——早期购买者支付接近零，后期购买者支付大得多，边际价格始终以固定斜率上升。链上实现位于 `curve/linear_price.rs`。
+
+### 斜率存储
+
+自 2026-12-07 升级起，斜率为 Q128.128 定点数。它拆分存储在 `PoolState` 的两个参数字段中：
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // low 64 bits in virtual_base
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+升级之前，斜率以 Q64 数字仅存储在 `virtual_base` 中，`virtual_quote` 未使用。在实际供应量下（`S` 约为 1e14–1e16），该斜率是一位整数或更小，对其取整会损失很大一部分募资额。一个 10 亿代币、30 SOL 的启动在售罄时仅达到约 24 SOL，而一个 100 亿代币的启动会将斜率取整为 0，根本无法创建。借助 128 个小数位，整个募资额的舍入误差低于一个报价单位，因此售罄的池恰好收集 `F`。
+
+<Note>
+  **索引器：** 对于线性价格池，读取两个字段并按上述方式组合它们。仅将 `virtual_base` 作为 Q64 斜率读取会得到大约低 2^64 倍的价格。更改时主网上没有线性价格池。
+</Note>
+
+### 整数公式
+
+所有金额都是 `u64`。中间乘积使用 256 位算术，且每次舍入都偏向池：
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // total quote paid for the first x base
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // inverse
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // must be > 0
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+由于每笔交易支付的是两个舍入后累计值之差，每笔交易的向上取整会相互抵消。将一次购买拆分为多笔交易的总成本与一笔交易相同。`SellExactOut` 会拒绝为零基础代币释放报价的请求。如果没有该检查，早期购买留下的舍入盈余可以被免费提取。
+
+### 平坦尾部
+
+`quote(x)` 向上取整，因此累计成本会在 `x = S` 之前略微达到 `F`。最后的 `tail ≈ S / (2F)` 个基础单位不增加任何报价。例如，一个 10 亿供应量、募资 1 SOL 的启动，其尾部为 333,333 个基础单位。在尾部内购买会花费 0 报价，而每笔购买必须至少支付 1 个报价单位，因此该处的不完全成交会被拒绝。一笔吃掉**全部**剩余基础代币的购买则改为收取一个报价单位并完成募资。一个单位是整个尾部按迁移价格计算的向上取整公允价值。参见[曲线终点](/zh/products/launchlab/instructions#end-of-the-curve)。
+
+对于 5,000 个报价单位或以上的募资额，迁移价格 `(F − migrate_fee) / (supply − total_locked − S)` 与曲线终点价格 `a · S` 的偏差在 1 bps 以内。
 
 ## 曲线形状比较
 

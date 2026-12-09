@@ -21,7 +21,7 @@ description: "LaunchLab'ın desteklediği eğri formülleri, kapalı form alım 
 | `base_supply_max` | Eğrinin hiç bir zaman basabileceği toplam base token sayısı. |
 | `base_supply_graduation` | Mezuniyete ulaşmak için satılması gereken base token sayısı. Genellikle `0.8 × base_supply_max`; kalan %20 mezuniyet sonrası havuzun ilk LP'si olur. |
 | `quote_reserve_target` | Mezuniyeti tetikleyen quote miktarı. `Initialize` sırasında eğri parametreleri + `base_supply_graduation` kullanılarak türetilir. |
-| `virtual_base` / `virtual_quote` | Constant-product eğrisi için sanal-rezerv tohumları. |
+| `virtual_base` / `virtual_quote` | Constant-product eğrisi için sanal-rezerv tohumları, fixed-price eğrisi için fiyat oranı ve linear-price eğrisi için Q128 eğiminin iki yarısı. |
 | `migrate_type` | Yeni başlatma için `CPSWAP` olmalıdır. Depolanan AMM v4 değeri yalnızca eski durumdur. Bkz. [`instructions`](/tr/products/launchlab/instructions). |
 | `fees.buy_numerator / buy_denominator` | Alım tarafı ücreti, örn. `100 / 10_000 = 1.00%`. |
 | `fees.sell_numerator / sell_denominator` | Satış tarafı ücreti. Genellikle alım ile aynı. |
@@ -61,12 +61,12 @@ price(s) = virtual_quote / virtual_base    (tüm s için sabit)
 
 Takımın ne zaman satın aldıklarından bağımsız olarak tüm katılımcılar için tekdüze fiyatlandırma istediği adil başlatmalar için yararlıdır. Mezuniyet, `base_supply_graduation` satıldığında tetiklenir (doğrusal maliyet ilişkisi `quote_reserve_target` türetimini basit hale getirir).
 
-## Linear-price eğrisi (`curve_type = 2`)
+## Linear-price eğrisi
 
-Fiyat `base_sold` ile doğrusal olarak artar:
+`curve_type = 2`. Fiyat `base_sold` ile doğrusal olarak artar:
 
 ```
-price(s) = a · s     (a = eğim, virtual_base / virtual_quote'dan türetilir)
+price(s) = a · s     (a = eğim)
 ```
 
 Entegre maliyet:
@@ -76,6 +76,47 @@ cost(s_0, s_1) = a · (s_1² − s_0²) / 2
 ```
 
 `base_sold` içinde ikinci dereceden — erken alıcılar neredeyse sıfır öderken, geç alıcılar önemli ölçüde daha fazla öder, marjinal fiyat her zaman sabit bir eğimde yükselir. Zincir üstü uygulama `curve/linear_price.rs` içinde yer alır.
+
+### Eğim depolaması
+
+2026-12-07 yükseltmesinden bu yana eğim, Q128.128 sabit noktalı bir sayıdır. İki `PoolState` parametre alanına bölünmüştür:
+
+```
+a_x128 = a · 2^128 = (virtual_quote << 64) | virtual_base   // alt 64 bit virtual_base içinde
+
+a_x128 = floor(F · 2^129 / S²)
+  F = total_quote_fund_raising
+  S = total_base_sell = 2 · F · (supply − total_locked) / (3 · F − migrate_fee)
+```
+
+Yükseltmeden önce eğim, yalnızca `virtual_base` içinde Q64 bir sayı olarak depolanıyordu ve `virtual_quote` kullanılmıyordu. Gerçekçi arzlarla (`S` yaklaşık 1e14–1e16), bu eğim tek haneli bir tam sayı veya daha azdı ve yuvarlanması toplanan tutarın büyük bir kısmını kaybettiriyordu. 1 milyar tokenlık, 30 SOL'lük bir başlatma tamamen satıldığında yalnızca yaklaşık 24 SOL'a ulaşıyordu ve 10 milyar tokenlık bir başlatmada eğim 0'a yuvarlanıyor ve hiç oluşturulamıyordu. 128 kesirli bit ile tüm toplamanın yuvarlama hatası bir quote biriminin altındadır, bu nedenle tamamen satılmış bir havuz tam olarak `F` toplar.
+
+<Note>
+  **Dizinleyiciler:** doğrusal fiyatlı bir havuz için her iki alanı da okuyun ve yukarıdaki gibi birleştirin. `virtual_base`'i tek başına Q64 eğim olarak okumak, yaklaşık 2^64 kat çok düşük bir fiyat verir. Değişiklik sırasında mainnet'te hiç doğrusal fiyatlı havuz yoktu.
+</Note>
+
+### Tam sayı formülleri
+
+Tüm tutarlar `u64`'tür. Ara çarpımlar 256 bit aritmetik kullanır ve her yuvarlama havuzun lehinedir:
+
+```
+quote(x) = ceil(a_x128 · x² / 2^129)          // ilk x base için ödenen toplam quote
+base(q)  = floor(sqrt(q · 2^129 / a_x128))     // tersi
+
+BuyExactIn   Δbase  = base(real_quote + Δquote) − real_base
+BuyExactOut  Δquote = quote(real_base + Δbase) − real_quote
+SellExactIn  Δquote = real_quote − quote(real_base − Δbase)
+SellExactOut Δbase  = real_base − base(real_quote − Δquote)   // > 0 olmalı
+spot price (Q64)    = a_x128 · real_base / 2^64
+```
+
+Her işlem iki yuvarlanmış kümülatif değerin farkını ödediği için, işlem başına yukarı yuvarlamalar teleskopik olarak birbirini götürür. Bir alımı birkaç işleme bölmek, tek işlemle aynı toplam maliyete sahiptir. `SellExactOut`, sıfır base karşılığında quote serbest bırakacak bir isteği reddeder. Bu kontrol olmadan, önceki alımların bıraktığı yuvarlama fazlası bedavaya çekilebilirdi.
+
+### Düz kuyruk
+
+`quote(x)` yukarı yuvarlandığı için kümülatif maliyet `F` değerine `x = S` olmadan biraz önce ulaşır. Son `tail ≈ S / (2F)` base birimi hiç quote eklemez. Örneğin, 1 SOL toplayan 1 milyar arzlı bir başlatmanın kuyruğu 333.333 base birimidir. Kuyruk içindeki bir alım 0 quote tutar ve her alım en az 1 quote birimi ödemelidir, bu nedenle oradaki kısmi bir dolum reddedilir. Kalan base'in **tamamını** alan bir alım bunun yerine bir quote birimi ile ücretlendirilir ve toplamayı tamamlar. Bir birim, tüm kuyruğun göç fiyatındaki yukarı yuvarlanmış gerçek değeridir. Bkz. [Eğrinin sonu](/tr/products/launchlab/instructions#end-of-the-curve).
+
+Göç fiyatı `(F − migrate_fee) / (supply − total_locked − S)`, 5.000 quote birimi veya daha fazla toplamalar için eğrinin bitiş fiyatı `a · S` ile 1 bps içinde eşleşir.
 
 ## Eğri şekli karşılaştırması
 
