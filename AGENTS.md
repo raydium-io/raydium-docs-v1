@@ -11,7 +11,8 @@
 ## Terminology
 
 - Prefer **CPMM** (constant-product market maker) for the new default pool, not "v5" or "raydium-cp-swap" outside of code references.
-- **AMM v4** is the original constant-product + OpenBook pool — always written with the version suffix.
+- **AMM v4** is the original constant-product pool. Its OpenBook integration has been removed; describe hybrid behavior only as historical. Always write the version suffix.
+- Compare **CPMM** and **CLMM** by liquidity allocation and fee handling: CPMM provides full-range liquidity with auto-compounding LP fees and simpler price discovery; CLMM provides granular control over chosen price ranges with separately collected fees. Do not describe CPMM as set-and-forget or imply guaranteed fee income.
 - **CLMM** is the concentrated-liquidity program; positions are NFTs, not LP tokens.
 - **Stable AMM** is the StableSwap-style pool program. **It is still a current product** — the docs cover it as a live integration target. Don't add deprecation banners.
 - **Farm v6** is the current farm generation; v3/v5 are wind-down only.
