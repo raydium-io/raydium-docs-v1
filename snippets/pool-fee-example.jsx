@@ -7,7 +7,31 @@ export const PoolFeeExample = () => {
   const config = configs[creatorBps];
   const creatorRate = (creatorBps / 100).toFixed(2) + "%";
 
-  const input = Math.min(1e12, Math.max(0, Number(volume) || 0));
+  const formatVolume = (value) => {
+    const [whole, fraction] = value.split(".");
+    const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return fraction === undefined ? grouped : grouped + "." + fraction;
+  };
+  const updateVolume = (event) => {
+    const field = event.currentTarget;
+    const raw = field.value.replace(/,/g, "");
+    if (!/^\d*\.?\d*$/.test(raw)) return;
+    const next = raw.replace(/^\./, "0.").replace(/^0+(?=\d)/, "");
+    const formatted = formatVolume(next);
+
+    // Keep the same digits to the right of the caret when commas move.
+    let remaining = field.value.slice(field.selectionStart).replace(/,/g, "").length;
+    let caret = formatted.length;
+    while (caret > 0 && remaining > 0) {
+      if (formatted[--caret] !== ",") remaining--;
+    }
+    if (event.nativeEvent.inputType === "deleteContentBackward" && formatted[caret - 1] === ",") caret--;
+    field.value = formatted;
+    field.setSelectionRange(caret, caret);
+    setVolume(next);
+  };
+
+  const input = Math.min(1e12, Number(volume));
   const tradeFee = input * 0.0025;
   const lpFees = tradeFee * 0.84;
   const creatorFee = input * creatorBps / 10000;
@@ -25,7 +49,7 @@ export const PoolFeeExample = () => {
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: 16 }}>
         <label style={{ display: "grid", gap: 6 }}>
           Swap volume (USD)
-          <input type="number" min="0" max="1000000000000" step="any" value={volume} onChange={(e) => setVolume(e.target.value)} style={{ ...inputStyle, border: "1px solid rgba(127,127,127,.5)", borderRadius: 6, padding: 8, background: "transparent" }} />
+          <input type="text" inputMode="decimal" value={formatVolume(volume)} onChange={updateVolume} style={{ ...inputStyle, border: "1px solid rgba(127,127,127,.5)", borderRadius: 6, padding: 8, background: "transparent" }} />
           {Number(volume) > 1e12 && <span>Volume capped at $1 trillion.</span>}
         </label>
         <label style={{ display: "grid", gap: 6 }}>
