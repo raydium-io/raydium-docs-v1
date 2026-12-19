@@ -5,24 +5,44 @@ export const PoolFeeExample = () => {
   const [preferredCreatorRate, setPreferredCreatorRate] = useState(500);
   const [includeCreator, setIncludeCreator] = useState(true);
 
-  // /main/cpmm-config, 2026-12-19. Trade rate → [creator rate, config index] pairs.
+  // /main/cpmm-config, 2026-12-19. Trade rate → [creator rate, config index, mainnet address].
+  // For the CPMM program, see reference/program-addresses.
   // Both rates use the API's millionths so fractional basis points stay exact.
   const tiers = {
-    50: [[14950, 16]],
-    300: [[9700, 13]],
-    2000: [[11100, 22], [19000, 21], [20500, 25], [21053, 23]],
-    2500: [[500, 0], [5500, 8], [7500, 9], [10000, 11], [12500, 20], [17500, 24]],
-    3000: [[500, 5], [12000, 12]],
-    3500: [[6500, 19]],
-    4000: [[8500, 17]],
-    5000: [[500, 4], [4000, 10], [7500, 15]],
-    7000: [[8000, 18]],
-    7500: [[5000, 14]],
-    10000: [[500, 1]],
-    15000: [[500, 6]],
-    20000: [[500, 2]],
-    25000: [[500, 7]],
-    40000: [[500, 3]],
+    50: [[14950, 16, "FMmwToGqT9iwDgsqvzLg65vcKSzKme4szbWqX1kyCBCJ"]],
+    300: [[9700, 13, "9UQpPzgjju8DhHGcdnGDuXck4VGnHzGhRxT2NmEr6aS8"]],
+    2000: [
+      [11100, 22, "9bVov41zAY4L81MkFzqPYirqyh2jDktxys2RdDd6Y4vq"],
+      [19000, 21, "DDjMX8BNVQjprycffhhPFgWaL1SVx6nB8wBVrkcPaskt"],
+      [20500, 25, "vzuWpAaK5JxW5nuL5n6AsKJwcNb6KBKD7GGgXJEZNoB"],
+      [21053, 23, "2LUhdN19zFJU7fUjWyRB5CfHmGSsA32NhL7qHmNj2rnB"],
+    ],
+    2500: [
+      [500, 0, "D4FPEruKEHrG5TenZ2mpDGEfu1iUvTiqBxvpU8HLBvC2"],
+      [5500, 8, "EUZHCdd8H7nueb2wLpxUqyuemdbe8TUxfCWcxVfARvgw"],
+      [7500, 9, "LNmHRmMvk9kmtepfTSr98kqGLThd61kH1DPWf2cVRaC"],
+      [10000, 11, "CRRS5ieQmBrZjWhcj99JuGrT5tyuWDaGAXLXLFjbAtjQ"],
+      [12500, 20, "627Jx6eN61TrdgMFSQt1QxvAmYWHXmzVA8M9FsKFtdkX"],
+      [17500, 24, "J8i7womMuz77H2TayV9bQ1FoxnD7nSDkaBNf5vjoBHjU"],
+    ],
+    3000: [
+      [500, 5, "BgxH5ifebqHDuiADWKhLjXGP5hWZeZLoCdmeWJLkRqLP"],
+      [12000, 12, "61GwTFRpjM3emvpnNoMT54oKnmjrQF6m1UQxmZRZQFRZ"],
+    ],
+    3500: [[6500, 19, "GwHmAEmoVeF1UAhNcMsbGsEURUTvS4S1b2ZCr1CbAvP7"]],
+    4000: [[8500, 17, "2vYYfNHJqfWMFNJThADkXPWTsLBcLjihAp9maaXpfMpa"]],
+    5000: [
+      [500, 4, "BhH6HphjBKXu2PkUc2aw3xEMdUvK14NXxE5LbNWZNZAA"],
+      [4000, 10, "Bq9YmSkZ6f13L4rPsx9MxSXuyPfKCBbvrbvarKti1LdG"],
+      [7500, 15, "GtdipqAcw8eAYxGcANs3vpN7UaN7UH7u89Kd8wPqLThd"],
+    ],
+    7000: [[8000, 18, "EwJc3KbDCfJyvCtTpLd58PMPkNBUMHnPioRLKHL3sQh1"]],
+    7500: [[5000, 14, "52MZUkNsRYzP4gn2mCaLTVtJQy2tpoF79hp5K1HhAxxX"]],
+    10000: [[500, 1, "G95xxie3XbkCqtE39GgQ9Ggc7xBC8Uceve7HFDEFApkc"]],
+    15000: [[500, 6, "B5u5x9S5pyaJdonf7bXUiEnBfEXsJWhNxXfLGAbRFtg2"]],
+    20000: [[500, 2, "2fGXL8uhqxJ4tpgtosHZXT4zcQap6j62z3bMDxdkMvy5"]],
+    25000: [[500, 7, "ESLj2Rzmvn3RhDo4Z18hY1wYmGyC9xM4ZtRXhvoFkDAi"]],
+    40000: [[500, 3, "C7Cx2pMLtjybS3mDKSfsBj4zQ3PRZGkKt7RCYTTbCSx2"]],
   };
   const tradeRates = Object.keys(tiers).map(Number);
   // Give adjacent rates equal space on the slider, including 205 and 210.53 bps.
@@ -33,7 +53,25 @@ export const PoolFeeExample = () => {
     Math.abs(option[0] - rate) < Math.abs(best[0] - rate) ? option : best
   );
   const selected = closestChoice(preferredCreatorRate);
-  const [creatorRate, config] = selected;
+  const [creatorRate, config, configAddress] = selected;
+  const [copyResult, setCopyResult] = useState(null);
+  const copyConfig = async () => {
+    try {
+      await navigator.clipboard.writeText(configAddress);
+      setCopyResult({ config, copied: true });
+    } catch {
+      setCopyResult({ config, copied: false });
+    }
+  };
+  useEffect(() => {
+    if (!copyResult) return;
+    if (copyResult.config !== config) {
+      setCopyResult(null);
+    } else if (copyResult.copied) {
+      const timer = setTimeout(() => setCopyResult(null), 2000);
+      return () => clearTimeout(timer);
+    }
+  }, [config, copyResult]);
   const stepCreator = (event) => {
     const forward = ["ArrowRight", "ArrowUp", "PageUp"].includes(event.key);
     if (!forward && !["ArrowLeft", "ArrowDown", "PageDown"].includes(event.key)) return;
@@ -122,7 +160,18 @@ export const PoolFeeExample = () => {
           Include creator fee
         </label>
         <span style={detail} role="status">
-          AMM config #{config} · {!includeCreator ? "Creator fees are off" : choices.length === 1
+          <button type="button" onClick={copyConfig} title={"Copy address " + configAddress}
+            aria-label={"Copy AMM config #" + config + " address"}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: 0, background: "none", border: 0, color: "inherit", font: "inherit", cursor: "pointer" }}>
+            AMM config #{config}
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <rect x="8" y="8" width="13" height="13" rx="2" />
+              <path d="M15 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1" />
+            </svg>
+          </button>
+          {" · "}{copyResult?.config === config ? (copyResult.copied ? "Address copied" :
+            <span>Copy manually <code style={{ userSelect: "all", overflowWrap: "anywhere" }}>{configAddress}</code></span>)
+            : !includeCreator ? "Creator fees are off" : choices.length === 1
             ? "Fixed creator fee for this tier" : choices.length + " creator fee options for this tier"}
         </span>
       </div>
