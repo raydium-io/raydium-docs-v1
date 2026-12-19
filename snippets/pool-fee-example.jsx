@@ -141,7 +141,6 @@ export const PoolFeeExample = () => {
         </div>
         <div style={row}><strong>Total fees paid by traders</strong><strong>{money(tradeFee + creatorFee)}</strong></div>
       </div>
-      <div style={detail}>This example assumes fees are charged on the swap input and the protocol receives 5% of creator fees at collection. Actual pool settings can differ.</div>
     </div>
   );
 };
