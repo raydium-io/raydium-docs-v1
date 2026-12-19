@@ -1,12 +1,16 @@
 export const PoolFeeExample = () => {
   const [volume, setVolume] = useState("1000");
   const [ownership, setOwnership] = useState(10);
-  const [enabled, setEnabled] = useState(true);
+  const [creatorBps, setCreatorBps] = useState(5);
+  // Creator fee (bps) → AMM config index for the 0.25% trade tier in /main/cpmm-config.
+  const configs = { 5: 0, 55: 8, 75: 9, 100: 11, 125: 20, 175: 24 };
+  const config = configs[creatorBps];
+  const creatorRate = (creatorBps / 100).toFixed(2) + "%";
 
   const input = Math.min(1e12, Math.max(0, Number(volume) || 0));
   const tradeFee = input * 0.0025;
   const lpFees = tradeFee * 0.84;
-  const creatorFee = enabled ? input * 0.0005 : 0;
+  const creatorFee = input * creatorBps / 10000;
   const collectionShare = creatorFee * 0.05;
   const money = (amount) => amount.toLocaleString("en-US", {
     style: "currency", currency: "USD", maximumFractionDigits: 4,
@@ -29,17 +33,27 @@ export const PoolFeeExample = () => {
           <input type="range" min="0" max="100" step="1" value={ownership} onChange={(e) => setOwnership(Number(e.target.value))} style={inputStyle} />
         </label>
       </div>
-      <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} style={{ accentColor: "#8c6eff" }} />
-        Include the optional 0.05% creator fee
-      </label>
+      <div style={{ display: "grid", gap: 6 }}>
+        <label style={{ display: "grid", gap: 6 }}>
+          Creator fee ({creatorRate} · {creatorBps} bps)
+          <input type="range" min="0" max="175" step="5" list="cpmm-creator-rates" value={creatorBps} aria-label="Creator fee" aria-valuetext={creatorRate + " (" + creatorBps + " basis points)"} onChange={(e) => setCreatorBps(Number(e.target.value))} style={inputStyle} />
+        </label>
+        <datalist id="cpmm-creator-rates">
+          {Object.keys(configs).map((bps) => <option key={bps} value={bps} />)}
+        </datalist>
+        <div style={detail} role="status">
+          {creatorBps === 0 ? "Creator fees are off." : config !== undefined
+            ? "AMM config #" + config + " pairs this creator fee with a 0.25% trading fee."
+            : "Example only. No 0.25% trading fee configuration offers this creator fee."}
+        </div>
+      </div>
       <div aria-live="polite" aria-atomic="true" style={{ display: "grid", gap: 12 }}>
         <div style={row}>
           <div>Liquidity providers<div style={detail}>Your share of LP fees is {money(lpFees * ownership / 100)}.</div></div>
           <strong>{money(lpFees)}</strong>
         </div>
         <div style={row}>
-          <div>Pool creator<div style={detail}>{enabled ? money(creatorFee) + " gross less " + money(collectionShare) + " at collection." : "Creator fees are off in this example."}</div></div>
+          <div>Pool creator{creatorBps > 0 && <div style={detail}>{money(creatorFee)} gross less {money(collectionShare)} at collection.</div>}</div>
           <strong>{money(creatorFee - collectionShare)}</strong>
         </div>
         <div style={row}>
