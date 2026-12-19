@@ -1,0 +1,54 @@
+export const PoolFeeExample = () => {
+  const [volume, setVolume] = useState("1000");
+  const [ownership, setOwnership] = useState(10);
+  const [enabled, setEnabled] = useState(true);
+
+  const input = Math.min(1e12, Math.max(0, Number(volume) || 0));
+  const tradeFee = input * 0.0025;
+  const lpFees = tradeFee * 0.84;
+  const creatorFee = enabled ? input * 0.0005 : 0;
+  const collectionShare = creatorFee * 0.05;
+  const money = (amount) => amount.toLocaleString("en-US", {
+    style: "currency", currency: "USD", maximumFractionDigits: 4,
+  });
+  const inputStyle = { width: "100%", boxSizing: "border-box", color: "inherit", font: "inherit", accentColor: "#8c6eff" };
+  const row = { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "baseline", borderTop: "1px solid rgba(127,127,127,.3)", paddingTop: 10 };
+  const detail = { fontSize: 14, lineHeight: 1.5, marginTop: 3 };
+
+  return (
+    <div className="not-prose" style={{ border: "1px solid rgba(127,127,127,.4)", borderRadius: 12, padding: 16, display: "grid", gap: 16, fontVariantNumeric: "tabular-nums" }}>
+      <strong>CPMM fee calculator</strong>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: 16 }}>
+        <label style={{ display: "grid", gap: 6 }}>
+          Swap volume (USD)
+          <input type="number" min="0" max="1000000000000" step="any" value={volume} onChange={(e) => setVolume(e.target.value)} style={{ ...inputStyle, border: "1px solid rgba(127,127,127,.5)", borderRadius: 6, padding: 8, background: "transparent" }} />
+          {Number(volume) > 1e12 && <span>Volume capped at $1 trillion.</span>}
+        </label>
+        <label style={{ display: "grid", gap: 6 }}>
+          Your share of liquidity ({ownership}%)
+          <input type="range" min="0" max="100" step="1" value={ownership} onChange={(e) => setOwnership(Number(e.target.value))} style={inputStyle} />
+        </label>
+      </div>
+      <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} style={{ accentColor: "#8c6eff" }} />
+        Include the optional 0.05% creator fee
+      </label>
+      <div aria-live="polite" aria-atomic="true" style={{ display: "grid", gap: 12 }}>
+        <div style={row}>
+          <div>Liquidity providers<div style={detail}>Your share of LP fees is {money(lpFees * ownership / 100)}.</div></div>
+          <strong>{money(lpFees)}</strong>
+        </div>
+        <div style={row}>
+          <div>Pool creator<div style={detail}>{enabled ? money(creatorFee) + " gross less " + money(collectionShare) + " at collection." : "Creator fees are off in this example."}</div></div>
+          <strong>{money(creatorFee - collectionShare)}</strong>
+        </div>
+        <div style={row}>
+          <div>Protocol and fund<div style={detail}>Protocol {money(tradeFee * 0.12 + collectionShare)} · Fund {money(tradeFee * 0.04)}</div></div>
+          <strong>{money(tradeFee * 0.16 + collectionShare)}</strong>
+        </div>
+        <div style={row}><strong>Total fees paid by traders</strong><strong>{money(tradeFee + creatorFee)}</strong></div>
+      </div>
+      <div style={detail}>This example uses a 0.25% trading fee and the standard 5% protocol share of creator fees at collection. Actual pool settings can differ.</div>
+    </div>
+  );
+};
