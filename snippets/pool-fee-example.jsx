@@ -181,7 +181,7 @@ export const PoolFeeExample = () => {
           <strong>{money(lpFees)}</strong>
         </div>
         <div style={row}>
-          <div>Pool creator{includeCreator && <div style={detail}>{money(creatorFee)} gross less {money(collectionShare)} at collection.</div>}</div>
+          <div>Net creator fee</div>
           <strong>{money(creatorFee - collectionShare)}</strong>
         </div>
         <div style={row}>
