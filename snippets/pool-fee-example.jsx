@@ -1,6 +1,6 @@
 export const PoolFeeExample = () => {
   const [volume, setVolume] = useState("1000");
-  const [ownership, setOwnership] = useState(10);
+  const [ownership, setOwnership] = useState(100);
   const [tradeRate, setTradeRate] = useState(2500);
   const [preferredCreatorRate, setPreferredCreatorRate] = useState(500);
   const [includeCreator, setIncludeCreator] = useState(true);
