@@ -11,14 +11,7 @@ description: "CLMM 如何将交易手续费拆分给 LP、协议和基金；三�
 
 ## 手续费档位
 
-CLMM 池在创建时会绑定一个 `AmmConfig`，该配置决定交易手续费率、协议份额和基金份额，以及**价格刻度间距**（参见 [`products/clmm/ticks-and-positions`](/zh/products/clmm/ticks-and-positions)）。以下是常见的公开档位（以实时 `GET https://api-v3.raydium.io/main/clmm-config` 为准）：
-
-| `AmmConfig` 索引 | `trade_fee_rate` | 刻度间距 | 典型用途 |
-|---|---|---|---|
-| 0 | `100`（0.01%） | 1 | 稳定币对 |
-| 1 | `500`（0.05%） | 10 | 相关性强的蓝筹币对 |
-| 2 | `2_500`（0.25%） | 60 | 标准币对 |
-| 3 | `10_000`（1.00%） | 120 | 高波动或长尾币对 |
+CLMM 池在创建时绑定一个 `AmmConfig`。该配置设置基础交易手续费率、协议和基金份额以及 **tick 间距**。费率列表见[费用对比](/zh/reference/fee-comparison#swap-fees-per-product)，范围边界见 [tick 间距](/zh/products/clmm/ticks-and-positions)。请读取当前配置，而不是假设某个配置索引代表特定费率。
 
 交易手续费率的单位是 `1/FEE_RATE_DENOMINATOR = 1/1_000_000` 的交易量。协议费率和基金费率使用相同的分母，但作用于**交易手续费**而非交易量——这与 CPMM 的约定一致。
 
@@ -41,9 +34,9 @@ step_lp          = step_trade_fee - step_protocol - step_fund
 
 ## 手续费按代币方向分配的原因
 
-在 CPMM 中，swap 手续费始终从输入代币扣除，另一侧不会产生协议/基金应计费。CLMM 在每个步骤中遵循相同规则：**手续费计入该步骤的输入代币**。由于多个刻度的 swap 方向一致，所有步骤均从同一代币扣费——因此实际上，任意一笔 swap 的手续费只流向*某一侧*。
+在默认的 `FromInput` 模式下，**交易手续费以交换的输入代币累积**。多 tick 交换方向一致，因此其各步骤收取同一代币。下面的单代币模式可以在某个交易方向上改为收取输出代币。
 
-若用户将 token0 换成 token1，则 `fee_growth_global_0_x64` 上升，`fee_growth_global_1_x64` 不变。本次 swap 中头寸以 token0 获得手续费。下一笔 swap 可能方向相反，转而增加 `fee_growth_global_1_x64`。随着时间推移，均衡的池子两侧都会积累手续费。
+在 `FromInput` 模式下，token0 → token1 交换会增加 `fee_growth_global_0_x64`，而 `fee_growth_global_1_x64` 不变。本次交换中头寸以 token0 赚取手续费。反向交换则计入 `fee_growth_global_1_x64`。因此，存在双向交易的池可以同时以两种代币累积手续费。
 
 ## 单侧手续费（`CollectFeeOn`）
 
@@ -55,7 +48,7 @@ step_lp          = step_trade_fee - step_protocol - step_fund
 | `Token0Only` | `1` | 手续费始终以 token0 计价。对于 0→1 的 swap，手续费来自输入代币（与 `FromInput` 相同）；对于 1→0 的 swap，手续费从 swap 输出（token0）扣除。 |
 | `Token1Only` | `2` | 与 `Token0Only` 对称——手续费始终以 token1 计价。 |
 
-**为什么池子会选择 `Token0Only` 或 `Token1Only`**——目的是让 LP 获得单一、可预期的计价货币。对于 `MEMECOIN / USDC` 这类以美元计价的 LP，选择 `Token1Only`（手续费始终结算为 USDC）后，LP 的盈亏不再受交易方向占比的影响。代价是：当手续费从 swap 输出扣除时，用户收到的是 `out − fee` 而非从输入端扣除的近似原值，因此报价逻辑须从输出端减去手续费。SDK 的 `computeAmountOut` 已根据 `fee_on` 处理这一分支；直接读取 `pool.fee_on` 的客户端代码应参照 `PoolState` 上的辅助函数：
+选择 `Token0Only` 或 `Token1Only` 可为头寸提供单一的交易手续费计价货币。这不会消除头寸或其已赚取费用的价格风险。当所选费率代币是交换输出时，报价必须从该输出中扣除交易手续费。读取 `pool.fee_on` 的客户端代码应参照 `PoolState` 上的辅助函数：
 
 ```rust
 pool.is_fee_on_input(zero_for_one: bool) -> bool   // true → fee is deducted from input
@@ -68,63 +61,66 @@ pool.is_fee_on_token0(zero_for_one: bool) -> bool  // for telemetry / accounting
 
 ## 动态手续费
 
-以 `enable_dynamic_fee = true` 创建的池子会在 `AmmConfig.trade_fee_rate` 基础上叠加一个基于波动率的附加费率。该机制是对 Trader Joe / Meteora 动态手续费设计的简化移植。
+你可以在 Raydium UI 中创建 CLMM 池时启用动态手续费。启用的池会在基础交易手续费率之上添加基于波动率的附加费。基础费来自其 `AmmConfig`；动态参数决定附加费如何响应价格变动。参见 [UI 费用选项](/zh/user-flows/create-clmm-pool#fee-options-in-the-ui)。
 
-### 状态
+### 动态手续费如何运作
 
-`PoolState.dynamic_fee_info` 包含五个校准参数（池子创建时 `DynamicFeeConfig` 的快照）以及每次 swap 更新的四个状态字段。字节布局参见 [`products/clmm/accounts`](/zh/products/clmm/accounts#dynamicfeeconfig-and-dynamicfeeinfo)。
+- **上升：** 价格偏离参考值的变动会提高波动率累加器。附加费随该累加器呈二次增长，并由控制系数和池的 tick 间距缩放。
+- **衰减：** 过滤周期控制参考值何时可以更新。在过滤阈值和重置阈值之间，参考值保留前一累加器的配置比例。达到或超过重置阈值时，下一次交换会将参考波动率重置为零。
+- **最大值：** 累加器有可配置的上限。程序另行将基础费加附加费的总额上限设为 **10%**。
 
-### 每笔 swap 的更新
+参考值更新在交换开始时发生，而不是在后台持续进行。交换期间的新价格变动可以在重置后再次提高手续费。附加费在程序的整数费用单位中向上取整。精确公式和边界规则见 [动态手续费数学](/zh/products/clmm/math#dynamic-fee-derivation)。
 
-每个 swap 步骤程序依次执行三个子步骤：
+<span id="verified-parameter-adjustment" />
 
-1. **衰减参考值**。若 `now - last_update_timestamp >= filter_period`，波动率参考值衰减。注意两个边界都是 `>=`，而不是 `>`：
+### 当前动态手续费参数
 
-    ```
-    if elapsed >= decay_period:
-        volatility_reference = 0
-    elif elapsed >= filter_period:
-        volatility_reference = volatility_accumulator * reduction_factor / 10_000
-    # else (elapsed < filter_period): hold the previous reference, and do not
-    #   advance last_update_timestamp either
-    ```
+这些主网模板已于 **2026-12-15** 验证。索引标识动态手续费模板，而不是池的基础费档位。
 
-2. **更新累加器**。新的累加器等于参考值加上已遍历的绝对距离（以 `tick_spacing` 为单位）乘以粒度缩放系数，并不超过配置的最大值：
+池在创建时复制其动态参数。对于现有池，请使用其 `dynamic_fee_info` 中存储的参数；当前模板不会自动应用到它。
 
-    ```
-    delta_idx     = abs(tick_spacing_index_reference - current_tick_spacing_index)
-    accumulator   = volatility_reference + delta_idx * 10_000   // VOLATILITY_ACCUMULATOR_SCALE
-    accumulator   = min(accumulator, max_volatility_accumulator)
-    ```
+| 动态配置 | 过滤周期（秒） | 重置阈值（秒） | 保留比例 | 上升控制 | 最大累加器 |
+|---|---|---|---|---|---|
+| 0 | 10 | 300 | 50% | 99,999 | 500,000 |
+| 1 | 10 | 600 | 50% | 19,723 | 390,000 |
+| 2 | 15 | 600 | 50% | 2,055 | 260,000 |
+| 3 | 30 | 900 | 50% | 1,736 | 200,000 |
 
-3. **计算附加费率**。附加费率关于累加器呈抛物线形（因为 swap 的"刻度距离"在标准公式中被平方），并通过 `dynamic_fee_control` 进行增益缩放：
+### 各参数控制什么
 
-    ```
-    fee_increment_rate = dynamic_fee_control * (accumulator * tick_spacing)^2
-                       / (100_000 * 10_000^2)
-    fee_rate           = AmmConfig.trade_fee_rate + fee_increment_rate
-    fee_rate           = min(fee_rate, 100_000)              // 10% cap
-    ```
+| 参数 | 含义 |
+|---|---|
+| `filter_period` | 参考值更新之间的最小秒数；它不会阻止累加器在该窗口内变化。 |
+| `decay_period` | 在此经过时间后，下一次交换会将参考波动率重置为零。这是重置阈值，不是半衰期。 |
+| `reduction_factor` | 在两个阈值之间更新时，对前一累加器的保留比例；分母 `10_000`。 |
+| `dynamic_fee_control` | 二次附加费中的上升系数。值越大，相同累加器和 tick 间距下的附加费越高。 |
+| `max_volatility_accumulator` | 累加器上限。将其与控制系数和 tick 间距结合，可计算最大附加费。 |
 
-10% 上限（`1e6` 单位下 `MAX_FEE_RATE_NUMERATOR = 100_000`）为硬编码安全限制；在实践中，调优后的配置通常远低于此上限。
+衰减在交换期间计算，而不是由后台计时器执行。交换可能在参考值重置后产生新的位移并提高累加器。
 
-### 参数选择
+### 按基础费档位划分的动态手续费
 
-以下是在试点池中有效的默认范围：
+下表将基础费配置与 Raydium API 推荐的动态模板配对。该映射已于 2026-12-15 对照主网账户数据核对。这些推荐不是程序对池可使用哪个模板的强制限制。
 
-| 参数 | 典型范围 | 说明 |
-|---|---|---|
-| `filter_period` | 30 – 60 秒 | 在微波动期间保持参考值；值越小响应越灵敏 |
-| `decay_period` | 300 – 1800 秒 | 平静窗口结束后，手续费回归基准 |
-| `reduction_factor` | 4_000 – 8_000 | 基于 `10_000`，值越高则高位手续费越难回落 |
-| `dynamic_fee_control` | 1_000 – 50_000 | 基于 `100_000`，曲线增益系数 |
-| `max_volatility_accumulator` | 100_000 – 10_000_000 | 附加费率的饱和上限 |
+| 基础交易费档位 | Tick 间距 | 动态配置 | 最大总交易费 |
+|---|---|---|---|
+| 0.01%、0.02%、0.03%、0.04%、0.05% | 1 | 0 | 0.26%–0.30%，取决于基础档位 |
+| 0.01%、0.05% | 10 | 0 | 10% |
+| 0.1%、0.15%、0.16%、0.18%、0.2% | 10 | 1 | 约 3.10%–3.20%，取决于基础档位 |
+| 0.25%、0.4%、0.5%、0.6%、0.8% | 60 | 2 | 约 5.25%–5.80%，取决于基础档位 |
+| 1%、2%、3%、4% | 120 | 3 | 10% |
 
-建议将历史 swap 数据代入公式进行离线回放，再调整 `dynamic_fee_control`，使平均手续费符合目标（例如，1σ 行情日为基准的 1.5 倍，3σ 行情日为 5 倍）。
+这些是**最大累加器下的计算上限**，不是每笔交换收取的费用。没有动态附加费时，交易费即基础档位。随着累加器上升，附加费逐步增加，直到达到累加器上限或总费率上限。
+
+例如，0.25% 基础档位、tick 间距 60 和动态配置 2 的最大附加费为 5.0011 个百分点，最大总交易费为 5.2511%。1% 基础档位、tick 间距 120 和配置 3 达到程序 10% 的总费率上限。
+
+相同的基础费可能出现在不同 tick 间距下，因此仅凭费率无法识别动态手续费行为。检查池的基础配置、tick 间距和存储的 `dynamic_fee_info`。通过 UI 创建池时，请查看所选档位提供的费用配置。
+
+来源：[费用计算](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs) 和 [参数定义](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs)，已对照主网账户和 API 的配置推荐核对。当前档位映射记录在 `reference/verification/clmm-fee-tiers-2026-12-15.json`。
 
 ### LP 所见
 
-动态手续费收入与基础手续费流经相同的累加器——`fee_growth_global_{0,1}_x64`，不存在单独的"动态手续费增长"字段。高波动池中的 LP 在波动期间自然获得更高手续费，无需额外的领取或结算指令。
+动态手续费的 LP 份额与基础手续费的 LP 份额流经相同的 `fee_growth_global_{0,1}_x64` 累加器。不存在单独的动态手续费领取。更高的费率不保证更高的手续费收入；收入还取决于交换量和头寸在活跃流动性中的份额。
 
 ### 集成方须知
 
@@ -267,5 +263,6 @@ for (const p of positions) {
 
 参考资料：
 
-- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
-- "Uniswap v3 Core" 白皮书，§7（手续费增长）
+- [Raydium CLMM 头寸手续费会计 — `states/personal_position.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/personal_position.rs)
+- [Raydium CLMM 动态手续费参数和参考值更新 — `states/pool_fee.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs)
+- [Raydium CLMM 交换手续费计算 — `instructions/swap.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs)

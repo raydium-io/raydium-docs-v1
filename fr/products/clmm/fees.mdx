@@ -11,14 +11,7 @@ description: "Comment le CLMM répartit les frais de trading entre LPs, protocol
 
 ## Paliers de frais
 
-Les pools CLMM sont liés à un `AmmConfig` à leur création ; cette configuration détermine le taux de frais de trading, les parts du protocole et du fonds, ainsi que le **tick spacing** (voir [`products/clmm/ticks-and-positions`](/fr/products/clmm/ticks-and-positions)). Paliers publiés habituellement (à confirmer en live via `GET https://api-v3.raydium.io/main/clmm-config`) :
-
-| Index `AmmConfig` | `trade_fee_rate` | Tick spacing | Usage typique |
-|---|---|---|---|
-| 0 | `100` (0,01 %) | 1 | Paires stables |
-| 1 | `500` (0,05 %) | 10 | Blue-chips corrélés |
-| 2 | `2_500` (0,25 %) | 60 | Paires standard |
-| 3 | `10_000` (1,00 %) | 120 | Actifs volatils ou longue traîne |
+Les pools CLMM sont liés à un `AmmConfig` à leur création. La configuration définit le taux de frais de trading de base, les parts du protocole et du fonds, ainsi que l'**espacement des ticks**. Consultez la [comparaison des frais](/fr/reference/fee-comparison#swap-fees-per-product) pour la liste des taux et l'[espacement des ticks](/fr/products/clmm/ticks-and-positions) pour les bornes de plage. Lisez la configuration actuelle plutôt que de supposer qu'un index de configuration identifie un taux particulier.
 
 Le taux de frais de trading est exprimé en unités de `1/FEE_RATE_DENOMINATOR = 1/1_000_000` du volume. Les taux de protocole et de fonds utilisent le même dénominateur, mais s'appliquent aux **frais de trading** et non au volume — même convention que le CPMM.
 
@@ -41,9 +34,9 @@ Comme pour le CPMM, les portions protocole et fonds résident dans les coffres m
 
 ## Pourquoi les frais sont par côté
 
-Contrairement au CPMM (où les frais d'un swap sont toujours prélevés sur le token d'entrée et l'autre côté du pool n'enregistre aucune accumulation protocole/fonds pour ce swap), le CLMM applique la même règle à chaque étape : **les frais s'accumulent dans le token qui sert d'entrée à cette étape**. Un swap multi-tick ayant une direction constante, toutes les étapes prélèvent des frais dans le même token — en pratique, les frais d'un swap donné vont donc toujours vers *un seul* côté.
+Dans le mode `FromInput` par défaut, **les frais de trading s'accumulent dans le jeton d'entrée du swap**. Un swap multi-tick a une direction constante, donc ses étapes prélèvent des frais dans le même jeton. Les modes à jeton unique ci-dessous peuvent plutôt prélever des frais sur le jeton de sortie dans un sens du trade.
 
-Si un utilisateur échange token0 → token1, `fee_growth_global_0_x64` augmente ; `fee_growth_global_1_x64` ne bouge pas. Les positions touchent des frais en token0 pour ce swap. Le swap suivant peut aller dans l'autre sens et créditer `fee_growth_global_1_x64` à la place. Sur la durée, un pool équilibré accumule des frais des deux côtés.
+En mode `FromInput`, un swap token0 → token1 augmente `fee_growth_global_0_x64`, tandis que `fee_growth_global_1_x64` ne change pas. Les positions gagnent des frais en token0 pour ce swap. Un swap dans le sens inverse crédite `fee_growth_global_1_x64` à la place. Un pool avec des swaps dans les deux sens peut donc accumuler des frais dans les deux jetons.
 
 ## Frais unilatéraux (`CollectFeeOn`)
 
@@ -55,7 +48,7 @@ Les pools créés via [`CreateCustomizablePool`](/fr/products/clmm/instructions)
 | `Token0Only` | `1` | Les frais sont toujours libellés en token0. Pour les swaps 0→1, le frais porte sur le token d'entrée (identique à `FromInput`). Pour les swaps 1→0, il est prélevé sur la sortie du swap (token0). |
 | `Token1Only` | `2` | Symétrique à `Token0Only` — frais toujours en token1. |
 
-**Pourquoi un pool choisirait `Token0Only` ou `Token1Only`** — pour offrir aux LPs une devise d'accumulation unique et prévisible. Pour des paires comme `MEMECOIN / USDC` où les LPs sont libellés en dollars, `Token1Only` est avantageux (les frais se règlent toujours en USDC) ; le P&L LP n'est alors pas affecté par le sens dominant des échanges. La contrepartie est que, dans les directions où le frais est prélevé sur la sortie du swap, l'utilisateur reçoit `out − fee` plutôt que `out − ε` depuis l'entrée — la logique de cotation doit donc déduire le frais du côté sortie. La fonction `computeAmountOut` du SDK gère ce branchement à partir de `fee_on` ; le code client qui lit `pool.fee_on` directement doit reproduire les fonctions utilitaires de `PoolState` :
+Sélectionner `Token0Only` ou `Token1Only` donne aux positions une seule devise d'accumulation des frais de trading. Cela ne supprime pas le risque de prix de la position ni de ses frais gagnés. Lorsque le jeton de frais choisi est la sortie du swap, la cotation doit déduire les frais de trading de cette sortie. Le code client qui lit `pool.fee_on` doit reproduire les fonctions utilitaires de `PoolState` :
 
 ```rust
 pool.is_fee_on_input(zero_for_one: bool) -> bool   // true → fee is deducted from input
@@ -68,63 +61,66 @@ pool.is_fee_on_token0(zero_for_one: bool) -> bool  // for telemetry / accounting
 
 ## Frais dynamiques
 
-Les pools créés avec `enable_dynamic_fee = true` appliquent une majoration pilotée par la volatilité, en plus de `AmmConfig.trade_fee_rate`. Le mécanisme est un portage simplifié du design de frais dynamiques Trader Joe / Meteora.
+Vous pouvez activer les frais dynamiques lors de la création d'un pool CLMM dans l'interface Raydium. Un pool activé ajoute une surcharge basée sur la volatilité à son taux de frais de trading de base. Le frais de base provient de son `AmmConfig` ; les paramètres dynamiques déterminent comment la surcharge réagit aux mouvements de prix. Voir les [options de frais de l'interface](/fr/user-flows/create-clmm-pool#fee-options-in-the-ui).
 
-### État
+### Fonctionnement des frais dynamiques
 
-`PoolState.dynamic_fee_info` contient cinq paramètres de calibrage (instantané de `DynamicFeeConfig` à la création du pool) ainsi que quatre champs d'état mis à jour à chaque swap. Voir [`products/clmm/accounts`](/fr/products/clmm/accounts#dynamicfeeconfig-and-dynamicfeeinfo) pour la disposition en mémoire.
+- **Montée en charge :** le mouvement du prix par rapport à la référence augmente l'accumulateur de volatilité. La surcharge croît quadratiquement avec cet accumulateur, échelonnée par le coefficient de contrôle et l'espacement des ticks du pool.
+- **Décroissance :** la période de filtre contrôle quand la référence peut être mise à jour. Entre les seuils de filtre et de réinitialisation, la référence conserve la fraction configurée de l'accumulateur précédent. À ou au-dessus du seuil de réinitialisation, le swap suivant remet la volatilité de référence à zéro.
+- **Maximum :** l'accumulateur a un plafond configurable. Le programme plafonne séparément le total du frais de base plus la surcharge à **10 %**.
 
-### Mise à jour par swap
+Les mises à jour de la référence ont lieu au début du swap, pas en continu en arrière-plan. Un nouveau mouvement de prix pendant un swap peut relever à nouveau le frais après une réinitialisation. La surcharge est arrondie vers le haut dans les unités entières de frais du programme. Voir les [mathématiques des frais dynamiques](/fr/products/clmm/math#dynamic-fee-derivation) pour la formule exacte et les règles de frontière.
 
-À chaque étape de swap, le programme exécute trois sous-étapes :
+<span id="verified-parameter-adjustment" />
 
-1. **Décroissance de la référence**. Si `now - last_update_timestamp >= filter_period`, la référence de volatilité décroît. Notez que les deux bornes sont `>=`, et non `>` :
+### Paramètres actuels des frais dynamiques
 
-    ```
-    if elapsed >= decay_period:
-        volatility_reference = 0
-    elif elapsed >= filter_period:
-        volatility_reference = volatility_accumulator * reduction_factor / 10_000
-    # else (elapsed < filter_period): hold the previous reference, and do not
-    #   advance last_update_timestamp either
-    ```
+Ces modèles mainnet ont été vérifiés le **2026-12-15**. L'index identifie le modèle de frais dynamiques, pas le palier de frais de base du pool.
 
-2. **Mise à jour de l'accumulateur**. Le nouvel accumulateur est la référence plus la distance absolue parcourue (en unités de `tick_spacing`), multipliée par une échelle de granularité, plafonnée au maximum configuré :
+Un pool copie ses paramètres dynamiques à la création. Pour un pool existant, utilisez les paramètres stockés dans son `dynamic_fee_info` ; le modèle actuel ne lui est pas appliqué automatiquement.
 
-    ```
-    delta_idx     = abs(tick_spacing_index_reference - current_tick_spacing_index)
-    accumulator   = volatility_reference + delta_idx * 10_000   // VOLATILITY_ACCUMULATOR_SCALE
-    accumulator   = min(accumulator, max_volatility_accumulator)
-    ```
+| Configuration dynamique | Filtre (secondes) | Seuil de réinitialisation (secondes) | Fraction retenue | Contrôle de montée en charge | Accumulateur maximal |
+|---|---|---|---|---|---|
+| 0 | 10 | 300 | 50 % | 99 999 | 500 000 |
+| 1 | 10 | 600 | 50 % | 19 723 | 390 000 |
+| 2 | 15 | 600 | 50 % | 2 055 | 260 000 |
+| 3 | 30 | 900 | 50 % | 1 736 | 200 000 |
 
-3. **Calcul de la majoration**. La majoration est parabolique par rapport à l'accumulateur (car la « distance en ticks » du swap est mise au carré dans la formule canonique), avec un gain contrôlé par `dynamic_fee_control` :
+### Ce que contrôle chaque paramètre
 
-    ```
-    fee_increment_rate = dynamic_fee_control * (accumulator * tick_spacing)^2
-                       / (100_000 * 10_000^2)
-    fee_rate           = AmmConfig.trade_fee_rate + fee_increment_rate
-    fee_rate           = min(fee_rate, 100_000)              // 10% cap
-    ```
+| Paramètre | Signification |
+|---|---|
+| `filter_period` | Secondes minimales entre les mises à jour de la référence ; cela n'empêche pas l'accumulateur de changer pendant cette fenêtre. |
+| `decay_period` | À ce temps écoulé, remettre la volatilité de référence à zéro lors du swap suivant. C'est un seuil de réinitialisation, pas une demi-vie. |
+| `reduction_factor` | Fraction retenue de l'accumulateur précédent lors de la mise à jour entre les deux seuils ; dénominateur `10_000`. |
+| `dynamic_fee_control` | Coefficient de montée en charge dans la surcharge quadratique. Des valeurs plus élevées produisent une surcharge plus importante pour le même accumulateur et le même espacement de ticks. |
+| `max_volatility_accumulator` | Plafond de l'accumulateur. Combinez-le avec le coefficient de contrôle et l'espacement des ticks pour calculer la surcharge maximale. |
 
-Le plafond à 10 % (`MAX_FEE_RATE_NUMERATOR = 100_000` en unités `1e6`) est codé en dur comme garde-fou ; en pratique, des configurations bien calibrées restent largement en-dessous.
+La décroissance est évaluée pendant les swaps, pas par un minuteur en arrière-plan. Un swap peut générer un nouveau déplacement et relever l'accumulateur après une réinitialisation de la référence.
 
-### Choix des paramètres
+### Frais dynamiques par palier de frais de base
 
-Plages types qui ont fonctionné dans des pools pilotes :
+Le tableau ci-dessous associe les configurations de frais de base aux modèles dynamiques recommandés par l'API Raydium. L'association a été vérifiée par rapport aux données de comptes mainnet le 2026-12-15. Ces recommandations ne constituent pas une restriction imposée par le programme sur le modèle qu'un pool peut utiliser.
 
-| Paramètre | Plage typique | Notes |
-|---|---|---|
-| `filter_period` | 30 – 60 s | Maintient la référence face à la micro-volatilité ; plus bas = plus réactif |
-| `decay_period` | 300 – 1800 s | Après cette période de calme, le frais revient à sa base |
-| `reduction_factor` | 4_000 – 8_000 | Sur `10_000`. Plus élevé = frais majoré plus persistant |
-| `dynamic_fee_control` | 1_000 – 50_000 | Sur `100_000`. Gain sur la courbe |
-| `max_volatility_accumulator` | 100_000 – 10_000_000 | Sature le plafond de la majoration |
+| Palier de frais de trading de base | Espacement des ticks | Configuration dynamique | Frais de trading totaux maximaux |
+|---|---|---|---|
+| 0,01 %, 0,02 %, 0,03 %, 0,04 %, 0,05 % | 1 | 0 | 0,26 %–0,30 %, selon le palier de base |
+| 0,01 %, 0,05 % | 10 | 0 | 10 % |
+| 0,1 %, 0,15 %, 0,16 %, 0,18 %, 0,2 % | 10 | 1 | Environ 3,10 %–3,20 %, selon le palier de base |
+| 0,25 %, 0,4 %, 0,5 %, 0,6 %, 0,8 % | 60 | 2 | Environ 5,25 %–5,80 %, selon le palier de base |
+| 1 %, 2 %, 3 %, 4 % | 120 | 3 | 10 % |
 
-Pour calibrer : rejouez des swaps historiques hors ligne sur la formule, puis ajustez `dynamic_fee_control` de façon que le frais moyen résultant corresponde à une cible (par ex., 1,5× la base les jours à 1σ, 5× les jours à 3σ).
+Ce sont des **plafonds calculés à l'accumulateur maximal**, pas le frais facturé à chaque swap. Sans surcharge dynamique, les frais de trading correspondent au palier de base. À mesure que l'accumulateur augmente, la surcharge s'ajoute jusqu'à atteindre le plafond de l'accumulateur ou le plafond du taux total.
+
+Par exemple, un palier de base de 0,25 % avec un espacement de ticks de 60 et la configuration dynamique 2 a une surcharge maximale de 5,0011 point de pourcentage, ce qui donne des frais de trading totaux maximaux de 5,2511 %. Un palier de base de 1 % avec un espacement de ticks de 120 et la configuration 3 atteint le plafond de taux total de 10 % du programme.
+
+Un même frais de base peut apparaître avec différents espacements de ticks, donc le taux seul n'identifie pas le comportement des frais dynamiques. Vérifiez la configuration de base du pool, l'espacement des ticks et son `dynamic_fee_info` stocké. Lors de la création d'un pool via l'interface, vérifiez la configuration de frais proposée pour le palier sélectionné.
+
+Source : [calcul des frais](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs) et [définitions des paramètres](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs), vérifiés par rapport aux comptes mainnet et aux recommandations de configuration de l'API. L'association actuelle des paliers est consignée dans `reference/verification/clmm-fee-tiers-2026-12-15.json`.
 
 ### Ce que voient les LPs
 
-Les revenus de frais dynamiques transitent par les mêmes accumulateurs que les frais de base — `fee_growth_global_{0,1}_x64`. Il n'existe pas de champ « croissance des frais dynamiques » séparé. Les LPs de pools volatils touchent simplement des frais plus élevés lors des périodes de volatilité, sans instruction de réclamation ou de règlement supplémentaire.
+La part LP des frais dynamiques transite par les mêmes accumulateurs `fee_growth_global_{0,1}_x64` que la part LP des frais de base. Il n'existe pas de réclamation séparée des frais dynamiques. Un taux plus élevé ne garantit pas des revenus de frais plus élevés ; les revenus dépendent aussi du volume de swap et de la part de liquidité active de la position.
 
 ### Ce que les intégrateurs doivent savoir
 
@@ -267,5 +263,6 @@ Les champs du layout sont `tokenFeesOwedA` / `tokenFeesOwedB` (et non `...Owed0`
 
 Sources :
 
-- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
-- Livre blanc « Uniswap v3 Core », §7 (croissance des frais)
+- [Comptabilité des frais de position CLMM — `states/personal_position.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/personal_position.rs)
+- [Paramètres des frais dynamiques et mises à jour de la référence CLMM — `states/pool_fee.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs)
+- [Calcul des frais de swap CLMM — `instructions/swap.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs)

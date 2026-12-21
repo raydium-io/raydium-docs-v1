@@ -11,14 +11,7 @@ description: "Como o CLMM divide a taxa de negociação entre LPs, protocolo e f
 
 ## Níveis de taxa
 
-Os pools CLMM estão vinculados a um `AmmConfig` no momento da criação; a configuração define a taxa de negociação, as participações do protocolo e do fundo, e o **tick spacing** (consulte [`products/clmm/ticks-and-positions`](/pt/products/clmm/ticks-and-positions)). Níveis típicos publicados (confirme os valores atuais em `GET https://api-v3.raydium.io/main/clmm-config`):
-
-| Índice `AmmConfig` | `trade_fee_rate` | Tick spacing | Uso típico |
-|---|---|---|---|
-| 0 | `100` (0,01%) | 1 | Pares estáveis |
-| 1 | `500` (0,05%) | 10 | Blue-chips correlacionados |
-| 2 | `2_500` (0,25%) | 60 | Pares padrão |
-| 3 | `10_000` (1,00%) | 120 | Ativos voláteis ou de longa cauda |
+Os pools CLMM estão vinculados a um `AmmConfig` no momento da criação. A configuração define a taxa de negociação base, as participações do protocolo e do fundo, e o **espaçamento de tick**. Consulte a [comparação de taxas](/pt/reference/fee-comparison#swap-fees-per-product) para a lista de taxas e [espaçamento de tick](/pt/products/clmm/ticks-and-positions) para os limites de intervalo. Leia a configuração atual em vez de assumir que um índice de config identifica uma taxa específica.
 
 A taxa de negociação é expressa em unidades de `1/FEE_RATE_DENOMINATOR = 1/1_000_000` do volume. As taxas do protocolo e do fundo usam o mesmo denominador, mas são aplicadas sobre a **taxa de negociação**, e não sobre o volume — a mesma convenção do CPMM.
 
@@ -41,9 +34,9 @@ Assim como no CPMM, as parcelas do protocolo e do fundo ficam nos vaults, mas s�
 
 ## Por que as taxas são por lado
 
-Ao contrário do CPMM (onde a taxa de um swap é sempre cobrada no token de entrada e o outro lado do pool nunca enxerga a acumulação de protocolo/fundo daquele swap), no CLMM a mesma regra se aplica em cada etapa: **as taxas se acumulam no token que é a entrada naquela etapa**. Como um swap com múltiplos ticks tem uma direção consistente, todas as etapas cobram taxas no mesmo token — na prática, as taxas de qualquer swap vão para *um* lado.
+No modo padrão `FromInput`, **as taxas de negociação acumulam-se no token de entrada do swap**. Um swap multi-tick tem uma direção consistente, então suas etapas cobram taxas no mesmo token. Os modos de token único abaixo podem, em vez disso, cobrar o token de saída em uma direção de negociação.
 
-Se o usuário troca token0 → token1, `fee_growth_global_0_x64` sobe; `fee_growth_global_1_x64` não se altera. As posições ganham taxas em token0 naquele swap. O próximo swap pode seguir a direção oposta e creditar `fee_growth_global_1_x64`. Com o tempo, um pool equilibrado acumula dos dois lados.
+No modo `FromInput`, um swap token0 → token1 aumenta `fee_growth_global_0_x64`, enquanto `fee_growth_global_1_x64` não muda. As posições ganham taxas em token0 nesse swap. Um swap na direção inversa credita `fee_growth_global_1_x64` em vez disso. Um pool com swaps em ambas as direções pode, portanto, acumular taxas nos dois tokens.
 
 ## Taxa unilateral (`CollectFeeOn`)
 
@@ -55,7 +48,7 @@ Pools criados via [`CreateCustomizablePool`](/pt/products/clmm/instructions) pod
 | `Token0Only` | `1` | A taxa é sempre denominada em token0. Para swaps 0→1, a taxa é o token de entrada (igual a `FromInput`). Para swaps 1→0, a taxa é retirada da saída do swap (token0). |
 | `Token1Only` | `2` | Simétrico a `Token0Only` — taxa sempre em token1. |
 
-**Por que um pool escolheria `Token0Only` ou `Token1Only`** — para oferecer aos LPs uma moeda de acumulação única e previsível. Pares como `MEMECOIN / USDC`, em que os LPs têm exposição em dólar, se beneficiam de `Token1Only` (taxas sempre liquidadas em USDC); o P&L do LP fica então imune à dominância de cada lado nas negociações. A contrapartida é que, nas direções em que a taxa sai da saída do swap, o usuário recebe `out − fee` em vez de `out − ε` da entrada — portanto, a lógica de cotação deve subtrair a taxa do lado de saída. O `computeAmountOut` do SDK trata essa bifurcação a partir de `fee_on`; código cliente que lê `pool.fee_on` diretamente deve espelhar as funções auxiliares de `PoolState`:
+Selecionar `Token0Only` ou `Token1Only` dá às posições uma única moeda de acumulação de taxas de negociação. Isso não elimina o risco de preço da posição nem das taxas ganhas. Quando o token de taxa escolhido é a saída do swap, a cotação deve deduzir a taxa de negociação dessa saída. Código cliente que lê `pool.fee_on` deve espelhar as funções auxiliares de `PoolState`:
 
 ```rust
 pool.is_fee_on_input(zero_for_one: bool) -> bool   // true → fee is deducted from input
@@ -68,63 +61,66 @@ pool.is_fee_on_token0(zero_for_one: bool) -> bool  // for telemetry / accounting
 
 ## Taxa dinâmica
 
-Pools criados com `enable_dynamic_fee = true` aplicam um acréscimo baseado em volatilidade sobre `AmmConfig.trade_fee_rate`. O mecanismo é uma adaptação simplificada do design de taxa dinâmica do Trader Joe / Meteora.
+Você pode ativar taxas dinâmicas ao criar um pool CLMM na UI da Raydium. Um pool ativado adiciona uma sobretaxa baseada em volatilidade à sua taxa de negociação base. A taxa base vem do seu `AmmConfig`; os parâmetros dinâmicos determinam como a sobretaxa responde ao movimento de preço. Consulte [opções de taxa na UI](/pt/user-flows/create-clmm-pool#fee-options-in-the-ui).
 
-### Estado
+### Como funcionam as taxas dinâmicas
 
-`PoolState.dynamic_fee_info` carrega cinco parâmetros de calibração (instantâneo de `DynamicFeeConfig` no momento da criação do pool) mais quatro campos de estado atualizados a cada swap. Consulte [`products/clmm/accounts`](/pt/products/clmm/accounts#dynamicfeeconfig-and-dynamicfeeinfo) para o layout em bytes.
+- **Aumento gradual:** o movimento de preço para longe da referência eleva o acumulador de volatilidade. A sobretaxa cresce quadraticamente com esse acumulador, escalada pelo coeficiente de controle e pelo espaçamento de tick do pool.
+- **Decaimento:** o período de filtro controla quando a referência pode ser atualizada. Entre os limites de filtro e de redefinição, a referência mantém a fração configurada do acumulador anterior. No limite de redefinição ou acima dele, o próximo swap redefine a volatilidade de referência para zero.
+- **Máximo:** o acumulador tem um teto configurável. O programa limita separadamente a taxa base total mais a sobretaxa a **10%**.
 
-### Atualização por swap
+As atualizações de referência ocorrem no início do swap, não continuamente em segundo plano. Novo movimento de preço durante um swap pode elevar a taxa novamente após uma redefinição. A sobretaxa é arredondada para cima nas unidades inteiras de taxa do programa. Consulte [matemática da taxa dinâmica](/pt/products/clmm/math#dynamic-fee-derivation) para a fórmula exata e as regras de limite.
 
-A cada etapa do swap, o programa executa três sub-etapas:
+<span id="verified-parameter-adjustment" />
 
-1. **Decaimento da referência**. Se `now - last_update_timestamp >= filter_period`, a referência de volatilidade decai. Note que ambos os limites são `>=`, não `>`:
+### Parâmetros atuais de taxa dinâmica
 
-    ```
-    if elapsed >= decay_period:
-        volatility_reference = 0
-    elif elapsed >= filter_period:
-        volatility_reference = volatility_accumulator * reduction_factor / 10_000
-    # else (elapsed < filter_period): hold the previous reference, and do not
-    #   advance last_update_timestamp either
-    ```
+Estes modelos da mainnet foram verificados em **2026-12-15**. O índice identifica o modelo de taxa dinâmica, não a camada de taxa base do pool.
 
-2. **Atualização do acumulador**. O novo acumulador é a referência mais a distância absoluta percorrida (em unidades de `tick_spacing`), multiplicada por uma escala de granularidade, limitada ao máximo configurado:
+Um pool copia seus parâmetros dinâmicos na criação. Para um pool existente, use os parâmetros armazenados em seu `dynamic_fee_info`; o modelo atual não é aplicado automaticamente a ele.
 
-    ```
-    delta_idx     = abs(tick_spacing_index_reference - current_tick_spacing_index)
-    accumulator   = volatility_reference + delta_idx * 10_000   // VOLATILITY_ACCUMULATOR_SCALE
-    accumulator   = min(accumulator, max_volatility_accumulator)
-    ```
+| Configuração dinâmica | Filtro (segundos) | Limite de redefinição (segundos) | Fração retida | Controle de aumento | Acumulador máximo |
+|---|---|---|---|---|---|
+| 0 | 10 | 300 | 50% | 99.999 | 500.000 |
+| 1 | 10 | 600 | 50% | 19.723 | 390.000 |
+| 2 | 15 | 600 | 50% | 2.055 | 260.000 |
+| 3 | 30 | 900 | 50% | 1.736 | 200.000 |
 
-3. **Cálculo do acréscimo**. O acréscimo é parabólico em função do acumulador (pois a "distância em ticks" do swap é elevada ao quadrado na fórmula canônica), com ganho escalado por `dynamic_fee_control`:
+### O que cada parâmetro controla
 
-    ```
-    fee_increment_rate = dynamic_fee_control * (accumulator * tick_spacing)^2
-                       / (100_000 * 10_000^2)
-    fee_rate           = AmmConfig.trade_fee_rate + fee_increment_rate
-    fee_rate           = min(fee_rate, 100_000)              // 10% cap
-    ```
+| Parâmetro | Significado |
+|---|---|
+| `filter_period` | Segundos mínimos entre atualizações da referência; não impede que o acumulador mude dentro dessa janela. |
+| `decay_period` | Nesse tempo decorrido, redefine a volatilidade de referência para zero no próximo swap. Este é um limite de redefinição, não uma meia-vida. |
+| `reduction_factor` | Fração retida do acumulador anterior ao atualizar entre os dois limites; denominador `10_000`. |
+| `dynamic_fee_control` | Coeficiente de aumento na sobretaxa quadrática. Valores maiores produzem uma sobretaxa maior para o mesmo acumulador e espaçamento de tick. |
+| `max_volatility_accumulator` | Teto do acumulador. Combine-o com o coeficiente de controle e o espaçamento de tick para calcular a sobretaxa máxima. |
 
-O limite de 10% (`MAX_FEE_RATE_NUMERATOR = 100_000` em unidades `1e6`) é fixo como salvaguarda; na prática, configurações bem ajustadas ficam bem abaixo disso.
+O decaimento é avaliado durante swaps, não por um temporizador em segundo plano. Um swap pode gerar novo deslocamento e elevar o acumulador após uma redefinição da referência.
 
-### Escolha dos parâmetros
+### Taxas dinâmicas por camada de taxa base
 
-Intervalos padrão que funcionaram em pools piloto:
+A tabela abaixo emparelha configurações de taxa base com os modelos dinâmicos recomendados pela API da Raydium. O mapeamento foi verificado contra dados de contas da mainnet em 2026-12-15. Essas recomendações não são uma restrição imposta pelo programa sobre qual modelo um pool pode usar.
 
-| Parâmetro | Intervalo típico | Notas |
-|---|---|---|
-| `filter_period` | 30 – 60 s | Mantém a referência durante micro-volatilidade; menor = mais reativo |
-| `decay_period` | 300 – 1800 s | Após esse período de calmaria, a taxa retorna à base |
-| `reduction_factor` | 4_000 – 8_000 | De `10_000`. Maior = taxa elevada mais persistente |
-| `dynamic_fee_control` | 1_000 – 50_000 | De `100_000`. Ganho sobre a curva |
-| `max_volatility_accumulator` | 100_000 – 10_000_000 | Satura o nível máximo que o acréscimo pode atingir |
+| Camada de taxa de negociação base | Espaçamento de tick | Configuração dinâmica | Taxa de negociação total máxima |
+|---|---|---|---|
+| 0,01%, 0,02%, 0,03%, 0,04%, 0,05% | 1 | 0 | 0,26%–0,30%, dependendo da camada base |
+| 0,01%, 0,05% | 10 | 0 | 10% |
+| 0,1%, 0,15%, 0,16%, 0,18%, 0,2% | 10 | 1 | Aproximadamente 3,10%–3,20%, dependendo da camada base |
+| 0,25%, 0,4%, 0,5%, 0,6%, 0,8% | 60 | 2 | Aproximadamente 5,25%–5,80%, dependendo da camada base |
+| 1%, 2%, 3%, 4% | 120 | 3 | 10% |
 
-Calibre reproduzindo swaps históricos offline contra a fórmula e ajuste `dynamic_fee_control` para que a taxa média resultante atinja um alvo (por exemplo, 1,5× a base em dias de 1σ, 5× em dias de 3σ).
+Estes são **tetos calculados no acumulador máximo**, não a taxa cobrada em cada swap. Sem sobretaxa dinâmica, a taxa de negociação é a camada base. À medida que o acumulador sobe, a sobretaxa é adicionada até que o teto do acumulador ou o limite da taxa total seja atingido.
+
+Por exemplo, uma camada base de 0,25% com espaçamento de tick 60 e configuração dinâmica 2 tem uma sobretaxa máxima de 5,0011 pontos percentuais, resultando em uma taxa de negociação total máxima de 5,2511%. Uma camada base de 1% com espaçamento de tick 120 e configuração 3 atinge o limite de 10% da taxa total do programa.
+
+A mesma taxa base pode aparecer com espaçamentos de tick diferentes, então a taxa sozinha não identifica o comportamento da taxa dinâmica. Verifique a configuração base do pool, o espaçamento de tick e o `dynamic_fee_info` armazenado. Ao criar um pool pela UI, revise a configuração de taxa oferecida para a camada selecionada.
+
+Fonte: [cálculo da taxa](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs) e [definições de parâmetros](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs), verificados contra contas da mainnet e as recomendações de configuração da API. O mapeamento atual de camadas está registrado em `reference/verification/clmm-fee-tiers-2026-12-15.json`.
 
 ### O que os LPs enxergam
 
-A receita de taxa dinâmica flui pelos mesmos acumuladores da taxa base — `fee_growth_global_{0,1}_x64`. Não há campo separado de "crescimento de taxa dinâmica". LPs em pools voláteis simplesmente ganham taxas mais altas em períodos de volatilidade, sem nenhuma instrução extra de reivindicação ou liquidação.
+A participação de LP da taxa dinâmica flui pelos mesmos acumuladores `fee_growth_global_{0,1}_x64` que a participação de LP da taxa base. Não há reivindicação separada de taxa dinâmica. Uma taxa mais alta não garante maior receita de taxas; a receita também depende do volume de swaps e da participação da posição na liquidez ativa.
 
 ### O que os integradores precisam saber
 
@@ -267,5 +263,6 @@ Os campos do layout são `tokenFeesOwedA` / `tokenFeesOwedB` (não `...Owed0` / 
 
 Fontes:
 
-- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
-- Whitepaper "Uniswap v3 Core", §7 (fee growth)
+- [Contabilização de taxas de posição do Raydium CLMM — `states/personal_position.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/personal_position.rs)
+- [Parâmetros de taxa dinâmica e atualizações de referência do Raydium CLMM — `states/pool_fee.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs)
+- [Cálculo da taxa de swap do Raydium CLMM — `instructions/swap.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs)

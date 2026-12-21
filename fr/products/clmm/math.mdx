@@ -296,38 +296,40 @@ Les ordres limites donnent donc aux traders *plus* de liquidité effective exact
 
 ## Dérivation des frais dynamiques
 
-`PoolState.dynamic_fee_info` porte l'état de volatilité. Chaque étape de swap calcule le taux de frais par étape comme :
+`PoolState.dynamic_fee_info` porte l'état de volatilité. La source publique calcule le taux de frais de trading pour chaque groupe de liquidité comme :
 
 $$
-\text{fee\_rate}_{\text{total}} = \text{trade\_fee\_rate}_{\text{config}} +
-\underbrace{\frac{\text{dynamic\_fee\_control} \cdot (\text{vol\_acc} \cdot \text{tick\_spacing})^2}
-{D_{\text{ctrl}} \cdot S_{\text{vol}}^2}}_{\text{surcharge dynamique}}
+\text{fee\_rate}_{\text{total}} = \min\left(100{,}000,\;\text{trade\_fee\_rate}_{\text{config}} +
+\left\lceil\frac{\text{dynamic\_fee\_control} \cdot (\text{vol\_acc} \cdot \text{tick\_spacing})^2}
+{D_{\text{ctrl}} \cdot S_{\text{vol}}^2}\right\rceil\right)
 $$
 
 où :
 
 - $D_{\text{ctrl}} = 100{,}000$ — `DYNAMIC_FEE_CONTROL_DENOMINATOR`
 - $S_{\text{vol}} = 10{,}000$ — `VOLATILITY_ACCUMULATOR_SCALE`
-- `vol_acc` est l'accumulateur par swap après la règle de mise à jour ci-dessous
+- `vol_acc` est l'accumulateur du groupe de liquidité en cours de traitement, après la mise à jour ci-dessous
 - `tick_spacing` provient de `PoolState.tick_spacing`
 
-Le résultat est limité à $100{,}000 / 10^6 = 10\%$.
+Les taux utilisent un dénominateur de $10^6$, donc le plafond du taux total est de 10 %. La composante dynamique arrondit **vers le haut** avant d'être ajoutée au frais de base. Le `max_volatility_accumulator` configuré est un plafond distinct sur l'accumulateur, pas un pourcentage de frais.
 
 ### Mise à jour de l'accumulateur
 
-Deux règles sont appliquées à chaque swap, dans l'ordre :
+Le swap met à jour la référence une fois au début, puis met à jour l'accumulateur pendant le traitement des groupes de liquidité.
 
-**Décroissance.** Le plancher de référence décroît en fonction du temps écoulé depuis la dernière mise à jour :
+**Mise à jour de la référence.** Soit $\Delta t$ le temps écoulé depuis `last_update_timestamp`, la dernière mise à jour de la référence. Ce n'est pas nécessairement le temps écoulé depuis le dernier swap :
 
 $$
 \text{vol\_ref} = \begin{cases}
-0 & \text{si } \Delta t > \text{decay\_period} \\
-\text{vol\_acc}_{\text{prev}} \cdot \dfrac{\text{reduction\_factor}}{10{,}000} & \text{si } \text{filter\_period} < \Delta t \le \text{decay\_period} \\
-\text{vol\_ref}_{\text{prev}} & \text{si } \Delta t \le \text{filter\_period}
+0 & \text{si } \Delta t \ge \text{decay\_period} \\
+\left\lfloor\text{vol\_acc}_{\text{prev}} \cdot \dfrac{\text{reduction\_factor}}{10{,}000}\right\rfloor & \text{si } \text{filter\_period} \le \Delta t < \text{decay\_period} \\
+\text{vol\_ref}_{\text{prev}} & \text{si } \Delta t < \text{filter\_period}
 \end{cases}
 $$
 
-**Accumulation.** Le nouvel accumulateur est la référence plus la distance de tick parcourue depuis l'index de référence précédent :
+À ou au-dessus de `filter_period`, définissez aussi l'index de référence sur l'index d'espacement de tick de départ du swap et avancez `last_update_timestamp`. Sous ce seuil, laissez les deux inchangés.
+
+**Mise à jour de l'accumulateur.** L'accumulateur est la référence plus le déplacement absolu depuis l'index de référence :
 
 $$
 \text{vol\_acc} = \min\left(
@@ -336,13 +338,15 @@ $$
 \right)
 $$
 
-`tick_spacing_index_reference` ($t_{\text{ref}}$) est en unités d'espacement de tick, pas en ticks bruts : $t_{\text{ref}} = \lfloor \text{tick\_current} / \text{tick\_spacing} \rfloor$.
+`tick_spacing_index_reference` ($t_{\text{ref}}$) est l'index de référence stocké en unités d'espacement de tick. L'index de groupe actuel suit les règles de frontière de la boucle de swap. L'accumulateur ne somme pas chaque mouvement aller-retour, et il n'a pas besoin d'égaler une valeur recalculée à partir du prix final après un franchissement de frontière.
 
 ### Pourquoi parabolique en distance de tick
 
-Élever au carré l'accumulateur signifie que le frais augmente comme le *carré* de la distance parcourue par le prix depuis son point de référence. Empiriquement, cela correspond à la mise à l'échelle de la variance du prix sous la pression d'une marche aléatoire : une excursion de tick 2× implique 4× la volatilité implicite, donc charge 4× la surcharge. Le paramètre `dynamic_fee_control` calibre le niveau absolu.
+Avant l'arrondi entier et les plafonds, doubler l'accumulateur multiplie la surcharge dynamique par quatre, à espacement de tick et `dynamic_fee_control` fixes. Le paramètre de contrôle échelonne la surcharge linéairement.
 
-La fenêtre `filter_period` empêche les minuscules oscillations sub-secondes (par exemple, les bots MEV sandwich) de gonfler l'accumulateur. La fenêtre `decay_period` empêche un seul pic passé de facturer des frais indéfiniment après que le marché se soit calmé.
+La fenêtre de filtre maintient la référence ; elle ne désactive pas les changements d'accumulateur et n'empêche pas le MEV. La décroissance/réinitialisation est évaluée au swap suivant, pas en continu en arrière-plan. Un nouveau déplacement dans ce swap peut relever à nouveau la surcharge.
+
+Vérifié par rapport à [`pool_fee.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs) et [`swap.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs), commit source `6d7a0f8`, le 2026-12-15. Voir le [tableau actuel des paramètres](/fr/products/clmm/fees#current-dynamic-fee-parameters) pour les modèles disponibles et leur comportement par niveau de frais.
 
 ## Robustesse numérique
 

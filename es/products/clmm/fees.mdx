@@ -11,14 +11,7 @@ description: "Cómo distribuye CLMM la comisión de cada operación entre LPs, p
 
 ## Niveles de comisión
 
-Los pools de CLMM se vinculan a un `AmmConfig` en el momento de su creación; la configuración determina la tasa de comisión de la operación, las participaciones del protocolo y del fondo, y el **espaciado de ticks** (ver [`products/clmm/ticks-and-positions`](/es/products/clmm/ticks-and-positions)). Niveles publicados típicos (verifica los valores actuales en `GET https://api-v3.raydium.io/main/clmm-config`):
-
-| Índice `AmmConfig` | `trade_fee_rate` | Espaciado de ticks | Uso típico |
-|---|---|---|---|
-| 0 | `100` (0.01%) | 1 | Pares estables |
-| 1 | `500` (0.05%) | 10 | Blue-chips correlacionados |
-| 2 | `2_500` (0.25%) | 60 | Pares estándar |
-| 3 | `10_000` (1.00%) | 120 | Volátiles o de cola larga |
+Los pools de CLMM se vinculan a un `AmmConfig` en el momento de su creación. La configuración establece la tasa base de comisión comercial, las participaciones del protocolo y del fondo, y el **espaciado de ticks**. Consulta la [comparación de comisiones](/es/reference/fee-comparison#swap-fees-per-product) para ver la lista de tasas y el [espaciado de ticks](/es/products/clmm/ticks-and-positions) para los límites de rango. Lee la configuración actual en lugar de asumir que un índice de configuración identifica una tasa particular.
 
 La tasa de comisión de la operación se expresa en unidades de `1/FEE_RATE_DENOMINATOR = 1/1_000_000` del volumen. Las tasas del protocolo y del fondo usan el mismo denominador, pero se aplican sobre la **comisión de la operación**, no sobre el volumen — la misma convención que en CPMM.
 
@@ -41,9 +34,9 @@ Al igual que en CPMM, las porciones del protocolo y del fondo se encuentran en l
 
 ## Por qué las comisiones son por lado
 
-A diferencia de CPMM (donde la comisión de un *swap* siempre se cobra en el token de entrada y el otro lado del pool nunca ve la acumulación de protocolo/fondo de ese *swap*), en CLMM la misma regla se aplica en cada paso: **las comisiones se acumulan en el token que sea la entrada en ese paso**. Como un *swap* multi-tick tiene una dirección constante, todos los pasos cobran comisiones en el mismo token — así que, en la práctica, las comisiones de cualquier *swap* van a *un solo* lado.
+En el modo predeterminado `FromInput`, **las comisiones comerciales se acumulan en el token de entrada del *swap***. Un *swap* multi-tick tiene una dirección constante, por lo que sus pasos cobran el mismo token. Los modos de un solo token a continuación pueden cobrar en su lugar el token de salida en una dirección de operación.
 
-Si un usuario intercambia token0 → token1, `fee_growth_global_0_x64` sube; `fee_growth_global_1_x64` no lo hace. Las posiciones acumulan comisiones en token0 en ese *swap*. El siguiente *swap* puede ir en la dirección contraria y acreditar `fee_growth_global_1_x64`. Con el tiempo, un pool equilibrado acumula en ambos lados.
+En el modo `FromInput`, un *swap* de token0 → token1 incrementa `fee_growth_global_0_x64`, mientras que `fee_growth_global_1_x64` no cambia. Las posiciones ganan comisiones en token0 en ese *swap*. Un *swap* en dirección inversa acredita `fee_growth_global_1_x64` en su lugar. Un pool con *swaps* en ambas direcciones puede, por tanto, acumular comisiones en ambos tokens.
 
 ## Comisión de un solo lado (`CollectFeeOn`)
 
@@ -55,7 +48,7 @@ Los pools creados mediante [`CreateCustomizablePool`](/es/products/clmm/instruct
 | `Token0Only` | `1` | La comisión siempre se denomina en token0. Para *swaps* 0→1, la comisión es el token de entrada (igual que `FromInput`). Para *swaps* 1→0, la comisión se toma de la salida del *swap* (token0). |
 | `Token1Only` | `2` | Simétrico a `Token0Only` — la comisión siempre en token1. |
 
-**Por qué un pool elegiría `Token0Only` o `Token1Only`** — para dar a los LPs una moneda de acumulación única y predecible. Los pares como `MEMECOIN / USDC`, donde los LPs están denominados en dólares, se benefician de `Token1Only` (las comisiones siempre se liquidan en USDC); el P&L del LP queda así libre de la influencia de qué lado domina el volumen. La contrapartida es que, en las direcciones donde la comisión sale de la salida del *swap*, el usuario recibe `out − fee` en lugar de `out − ε` desde la entrada, por lo que la lógica de cotización debe restar la comisión del lado de salida. El método `computeAmountOut` del SDK gestiona esta bifurcación a partir de `fee_on`; el código cliente que lee `pool.fee_on` directamente debe replicar las funciones auxiliares de `PoolState`:
+Seleccionar `Token0Only` o `Token1Only` da a las posiciones una sola moneda de acumulación de comisiones comerciales. Esto no elimina el riesgo de precio de la posición ni de las comisiones ganadas. Cuando el token de comisión elegido es la salida del *swap*, la cotización debe deducir la comisión comercial de esa salida. El código cliente que lee `pool.fee_on` debe replicar las funciones auxiliares de `PoolState`:
 
 ```rust
 pool.is_fee_on_input(zero_for_one: bool) -> bool   // true → fee is deducted from input
@@ -68,63 +61,66 @@ pool.is_fee_on_token0(zero_for_one: bool) -> bool  // for telemetry / accounting
 
 ## Comisión dinámica
 
-Los pools creados con `enable_dynamic_fee = true` aplican un recargo impulsado por la volatilidad por encima de `AmmConfig.trade_fee_rate`. El mecanismo es una adaptación simplificada del diseño de comisión dinámica de Trader Joe / Meteora.
+Puedes habilitar comisiones dinámicas al crear un pool de CLMM en la interfaz de Raydium. Un pool habilitado añade un recargo basado en la volatilidad a su tasa base de comisión comercial. La comisión base proviene de su `AmmConfig`; los parámetros dinámicos determinan cómo responde el recargo al movimiento del precio. Consulta las [opciones de comisión en la interfaz](/es/user-flows/create-clmm-pool#fee-options-in-the-ui).
 
-### Estado
+### Cómo funcionan las comisiones dinámicas
 
-`PoolState.dynamic_fee_info` contiene cinco parámetros de calibración (instantánea de `DynamicFeeConfig` en el momento de creación del pool) más cuatro campos de estado que se actualizan con cada *swap*. Consulta [`products/clmm/accounts`](/es/products/clmm/accounts#dynamicfeeconfig-and-dynamicfeeinfo) para ver el diseño de bytes.
+- **Aumento gradual:** el movimiento del precio lejos de la referencia eleva el acumulador de volatilidad. El recargo crece de forma cuadrática con ese acumulador, escalado por el coeficiente de control y el espaciado de ticks del pool.
+- **Decaimiento:** el periodo de filtro controla cuándo puede actualizarse la referencia. Entre los umbrales de filtro y reinicio, la referencia retiene la fracción configurada del acumulador anterior. En o por encima del umbral de reinicio, el siguiente *swap* reinicia la volatilidad de referencia a cero.
+- **Máximo:** el acumulador tiene un techo configurable. El programa limita por separado la comisión base más el recargo en un total del **10%**.
 
-### Actualización por *swap*
+Las actualizaciones de referencia ocurren al inicio del *swap*, no de forma continua en segundo plano. Un nuevo movimiento de precio durante un *swap* puede volver a elevar la comisión después de un reinicio. El recargo se redondea hacia arriba en las unidades enteras de comisión del programa. Consulta la [matemática de comisiones dinámicas](/es/products/clmm/math#dynamic-fee-derivation) para ver la fórmula exacta y las reglas de límites.
 
-En cada paso del *swap*, el programa ejecuta tres subpasos:
+<span id="verified-parameter-adjustment" />
 
-1. **Decaimiento de referencia**. Si `now - last_update_timestamp >= filter_period`, la referencia de volatilidad decae. Ten en cuenta que ambos límites son `>=`, no `>`:
+### Parámetros actuales de comisión dinámica
 
-    ```
-    if elapsed >= decay_period:
-        volatility_reference = 0
-    elif elapsed >= filter_period:
-        volatility_reference = volatility_accumulator * reduction_factor / 10_000
-    # else (elapsed < filter_period): hold the previous reference, and do not
-    #   advance last_update_timestamp either
-    ```
+Estas plantillas de mainnet se verificaron el **2026-12-15**. El índice identifica la plantilla de comisión dinámica, no el nivel de comisión base del pool.
 
-2. **Actualización del acumulador**. El nuevo acumulador es la referencia más la distancia absoluta recorrida (en unidades de `tick_spacing`), multiplicada por una escala de granularidad, con un tope en el máximo configurado:
+Un pool copia sus parámetros dinámicos en la creación. Para un pool existente, usa los parámetros almacenados en su `dynamic_fee_info`; la plantilla actual no se le aplica automáticamente.
 
-    ```
-    delta_idx     = abs(tick_spacing_index_reference - current_tick_spacing_index)
-    accumulator   = volatility_reference + delta_idx * 10_000   // VOLATILITY_ACCUMULATOR_SCALE
-    accumulator   = min(accumulator, max_volatility_accumulator)
-    ```
+| Configuración dinámica | Filtro (segundos) | Umbral de reinicio (segundos) | Fracción retenida | Control de aumento | Acumulador máximo |
+|---|---|---|---|---|---|
+| 0 | 10 | 300 | 50% | 99,999 | 500,000 |
+| 1 | 10 | 600 | 50% | 19,723 | 390,000 |
+| 2 | 15 | 600 | 50% | 2,055 | 260,000 |
+| 3 | 30 | 900 | 50% | 1,736 | 200,000 |
 
-3. **Cálculo del recargo**. El recargo es parabólico en el acumulador (ya que la "distancia en ticks" del *swap* se eleva al cuadrado en la fórmula canónica), escalado en ganancia por `dynamic_fee_control`:
+### Qué controla cada parámetro
 
-    ```
-    fee_increment_rate = dynamic_fee_control * (accumulator * tick_spacing)^2
-                       / (100_000 * 10_000^2)
-    fee_rate           = AmmConfig.trade_fee_rate + fee_increment_rate
-    fee_rate           = min(fee_rate, 100_000)              // 10% cap
-    ```
+| Parámetro | Significado |
+|---|---|
+| `filter_period` | Segundos mínimos entre actualizaciones de referencia; no impide que el acumulador cambie dentro de esa ventana. |
+| `decay_period` | En este tiempo transcurrido, reinicia la volatilidad de referencia a cero en el siguiente *swap*. Es un umbral de reinicio, no una semivida. |
+| `reduction_factor` | Fracción retenida del acumulador anterior al actualizar entre los dos umbrales; denominador `10_000`. |
+| `dynamic_fee_control` | Coeficiente de aumento en el recargo cuadrático. Valores más grandes producen un recargo mayor para el mismo acumulador y espaciado de ticks. |
+| `max_volatility_accumulator` | Techo del acumulador. Combínalo con el coeficiente de control y el espaciado de ticks para calcular el recargo máximo. |
 
-El tope del 10% (`MAX_FEE_RATE_NUMERATOR = 100_000` en unidades de `1e6`) está fijado en el código como medida de seguridad; en la práctica, configuraciones bien calibradas se mantienen muy por debajo.
+El decaimiento se evalúa durante los *swaps*, no mediante un temporizador en segundo plano. Un *swap* puede generar un nuevo desplazamiento y elevar el acumulador después de un reinicio de referencia.
 
-### Elección de parámetros
+### Comisiones dinámicas por nivel de comisión base
 
-Rangos predeterminados que han funcionado en pools piloto:
+La tabla siguiente empareja configuraciones de comisión base con las plantillas dinámicas recomendadas por la API de Raydium. El mapeo se verificó contra datos de cuentas de mainnet el 2026-12-15. Estas recomendaciones no son una restricción impuesta por el programa sobre qué plantilla puede usar un pool.
 
-| Parámetro | Rango típico | Notas |
-|---|---|---|
-| `filter_period` | 30 – 60 s | Mantiene la referencia ante micro-volatilidad; menor = más reactivo |
-| `decay_period` | 300 – 1800 s | Tras esta ventana de calma, la comisión vuelve a la base |
-| `reduction_factor` | 4_000 – 8_000 | De `10_000`. Mayor = comisión elevada más persistente |
-| `dynamic_fee_control` | 1_000 – 50_000 | De `100_000`. Ganancia sobre la curva |
-| `max_volatility_accumulator` | 100_000 – 10_000_000 | Satura el nivel máximo que puede alcanzar el recargo |
+| Nivel de comisión comercial base | Espaciado de ticks | Configuración dinámica | Comisión comercial total máxima |
+|---|---|---|---|
+| 0.01%, 0.02%, 0.03%, 0.04%, 0.05% | 1 | 0 | 0.26%–0.30%, según el nivel base |
+| 0.01%, 0.05% | 10 | 0 | 10% |
+| 0.1%, 0.15%, 0.16%, 0.18%, 0.2% | 10 | 1 | Aproximadamente 3.10%–3.20%, según el nivel base |
+| 0.25%, 0.4%, 0.5%, 0.6%, 0.8% | 60 | 2 | Aproximadamente 5.25%–5.80%, según el nivel base |
+| 1%, 2%, 3%, 4% | 120 | 3 | 10% |
 
-Calibra reproduciendo *swaps* históricos fuera de cadena con la fórmula, y ajusta `dynamic_fee_control` para que la comisión promedio resultante se ajuste a un objetivo (por ejemplo, 1.5× la base en días de 1σ, 5× en días de 3σ).
+Estos son **techos calculados en el acumulador máximo**, no la comisión cobrada en cada *swap*. Sin recargo dinámico, la comisión comercial es el nivel base. A medida que sube el acumulador, el recargo se suma hasta alcanzar el techo del acumulador o el límite de la tasa total.
+
+Por ejemplo, un nivel base de 0.25% con espaciado de ticks 60 y configuración dinámica 2 tiene un recargo máximo de 5.0011 puntos porcentuales, lo que da una comisión comercial total máxima de 5.2511%. Un nivel base de 1% con espaciado de ticks 120 y configuración 3 alcanza el límite del 10% de tasa total del programa.
+
+La misma comisión base puede aparecer con distintos espaciados de ticks, por lo que la tasa por sí sola no identifica el comportamiento de comisión dinámica. Revisa la configuración base del pool, el espaciado de ticks y el `dynamic_fee_info` almacenado. Al crear un pool a través de la interfaz, revisa la configuración de comisión ofrecida para tu nivel seleccionado.
+
+Fuente: [cálculo de comisiones](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs) y [definiciones de parámetros](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs), verificados contra cuentas de mainnet y las recomendaciones de configuración de la API. El mapeo actual de niveles está registrado en `reference/verification/clmm-fee-tiers-2026-12-15.json`.
 
 ### Lo que ven los LPs
 
-Los ingresos por comisión dinámica fluyen a través de los mismos acumuladores que la comisión base — `fee_growth_global_{0,1}_x64`. No existe un campo separado de "crecimiento de comisión dinámica". Los LPs en pools volátiles simplemente ganan comisiones más altas durante los períodos de volatilidad, sin necesidad de ninguna reclamación adicional ni instrucción de liquidación.
+La participación de LP de la comisión dinámica fluye a través de los mismos acumuladores `fee_growth_global_{0,1}_x64` que la participación de LP de la comisión base. No hay una reclamación separada de comisión dinámica. Una tasa más alta no garantiza mayores ingresos por comisiones; los ingresos también dependen del volumen de *swaps* y de la participación de la posición en la liquidez activa.
 
 ### Lo que los integradores deben saber
 
@@ -267,5 +263,6 @@ Los campos del layout son `tokenFeesOwedA` / `tokenFeesOwedB` (no `...Owed0` / `
 
 Fuentes:
 
-- [`raydium-io/raydium-clmm` — `states/pool.rs`, `libraries/fixed_point_64.rs`](https://github.com/raydium-io/raydium-clmm)
-- Libro blanco "Uniswap v3 Core", §7 (crecimiento de comisiones)
+- [Contabilidad de comisiones de posiciones de Raydium CLMM — `states/personal_position.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/personal_position.rs)
+- [Parámetros de comisión dinámica y actualizaciones de referencia de Raydium CLMM — `states/pool_fee.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/states/pool_fee.rs)
+- [Cálculo de comisiones de swap de Raydium CLMM — `instructions/swap.rs`](https://github.com/raydium-io/raydium-clmm/blob/6d7a0f82d2f293c553c69aaf943377367c6c4cc6/programs/amm/src/instructions/swap.rs)
